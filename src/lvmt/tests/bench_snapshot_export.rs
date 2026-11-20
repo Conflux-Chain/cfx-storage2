@@ -27,7 +27,7 @@ fn env_or(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |v| v.parse().unwrap())
 }
 
-fn mb(bytes: u64) -> String {
+pub(super) fn mb(bytes: u64) -> String {
     match bytes {
         b if b >= 1_000_000_000 => format!("{:.2} GB", b as f64 / 1e9),
         b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
@@ -36,7 +36,7 @@ fn mb(bytes: u64) -> String {
 }
 
 /// Resident memory of this process, from `/proc/self/status`.
-fn rss() -> u64 {
+pub(super) fn rss() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
     line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024
@@ -44,7 +44,7 @@ fn rss() -> u64 {
 
 /// Runs `f` while sampling the resident memory every 100 ms; returns its result
 /// and the highest sample.
-fn with_peak_rss<T>(f: impl FnOnce() -> T) -> (T, u64) {
+pub(super) fn with_peak_rss<T>(f: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let done = Arc::new(AtomicBool::new(false));
     let peak = Arc::new(AtomicU64::new(rss()));
