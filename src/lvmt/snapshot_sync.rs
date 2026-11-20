@@ -11,27 +11,22 @@
 //!   [`super::snapshot_export::SnapshotExport`] of `N` (one pass over all items
 //!   of `N`; keep it while serving `N`), which serves the manifest and the chunks
 //!   by chunk id, in whatever order the receiver asks for them.
-//! - Receiver: [`LvmtStorage::begin_import`], [`ImportSession::apply_chunk`] for
+//! - Receiver: [`super::example::LvmtStorage::begin_import`], [`super::snapshot_import::ImportSession::apply_chunk`] for
 //!   each chunk (anchor chunks before the data chunks that use them, otherwise
-//!   [`Applied::Deferred`]), then [`ImportSession::finalize`].
+//!   [`Applied::Deferred`]), then [`super::snapshot_import::ImportSession::finalize`].
 //!
-//! Receiver status: skeleton. Chunks are decoded and checked against the
-//! manifest, not verified, and `finalize` writes nothing yet.
+//! Verification and the write of the import: [`super::snapshot_import`].
 
 use ethereum_types::H256;
 
 use crate::{
-    backends::{
-        serde::{Decode, Encode},
-        DatabaseTrait, HistoricalTableName, PendingTableName,
-    },
+    backends::serde::{Decode, Encode},
     errors::{Result, SnapshotSyncError},
     middlewares::CommitID,
     StorageError,
 };
 
 use super::{
-    example::LvmtStorage,
     proof::StateRootParts,
     state_root::StateRoot,
     types::{AmtId, AuthChangeKey, AuthChangeNode, CurvePointWithVersion, LvmtValue},
@@ -110,7 +105,7 @@ pub enum SnapshotChunk {
     },
 }
 
-/// Outcome of [`ImportSession::apply_chunk`].
+/// Outcome of [`super::snapshot_import::ImportSession::apply_chunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
     Accepted,
@@ -312,7 +307,7 @@ impl SnapshotChunk {
     }
 
     /// The anchor commits the items of a data chunk refer to.
-    fn anchor_indices(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn anchor_indices(&self) -> impl Iterator<Item = u32> + '_ {
         let (kv, amt): (&[_], &[_]) = match self {
             SnapshotChunk::Anchor { .. } => (&[], &[]),
             SnapshotChunk::Data {
@@ -324,108 +319,6 @@ impl SnapshotChunk {
         kv.iter()
             .map(|(_, _, i)| *i)
             .chain(amt.iter().map(|(_, _, i)| *i))
-    }
-}
-
-// Receiver
-impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> LvmtStorage<D, P> {
-    /// Starts importing the snapshot described by an encoded manifest.
-    ///
-    /// Skeleton: the manifest is decoded, not verified.
-    pub fn begin_import(&self, manifest: &[u8]) -> Result<ImportSession> {
-        let manifest = Manifest::from_bytes(manifest)?;
-        let anchor_parts = {
-            let mut parts = vec![0u32; manifest.anchor_commits.len()];
-            for id in &manifest.chunks {
-                if let ChunkId::Anchor { commit_index, .. } = *id {
-                    let slot = parts
-                        .get_mut(commit_index as usize)
-                        .ok_or(malformed("anchor chunk of an unknown commit"))?;
-                    *slot += 1;
-                }
-            }
-            parts
-        };
-        let mut sorted = manifest.chunks.clone();
-        sorted.sort();
-        if sorted.windows(2).any(|w| w[0] == w[1]) {
-            return Err(malformed("duplicate chunk id"));
-        }
-        Ok(ImportSession {
-            applied: vec![false; manifest.chunks.len()],
-            anchor_parts_missing: anchor_parts,
-            manifest,
-        })
-    }
-}
-
-/// An import in progress, see [`LvmtStorage::begin_import`].
-pub struct ImportSession {
-    manifest: Manifest,
-    /// `applied[i]`: whether `manifest.chunks[i]` has been applied.
-    applied: Vec<bool>,
-    /// Per anchor commit, the number of its anchor chunks not applied yet.
-    anchor_parts_missing: Vec<u32>,
-}
-
-impl ImportSession {
-    pub fn header(&self) -> ManifestHeader {
-        self.manifest.header
-    }
-
-    /// Applies one encoded chunk.
-    ///
-    /// Skeleton: the chunk is decoded and checked against the manifest, not
-    /// verified, and its contents are not kept.
-    pub fn apply_chunk(&mut self, chunk: &[u8]) -> Result<Applied> {
-        let chunk = SnapshotChunk::from_bytes(chunk)?;
-        let id = chunk.id();
-        let position = self
-            .manifest
-            .chunks
-            .iter()
-            .position(|listed| *listed == id)
-            .ok_or(SnapshotSyncError::UnknownChunk)?;
-        if self.applied[position] {
-            return Ok(Applied::AlreadyApplied);
-        }
-        // A bad index is an error even when some anchor chunks are still missing.
-        let mut deferred = false;
-        for index in chunk.anchor_indices() {
-            match self.anchor_parts_missing.get(index as usize) {
-                None => return Err(malformed("anchor index out of range")),
-                Some(&missing) => deferred |= missing > 0,
-            }
-        }
-        if deferred {
-            return Ok(Applied::Deferred);
-        }
-        if let ChunkId::Anchor { commit_index, .. } = id {
-            self.anchor_parts_missing[commit_index as usize] -= 1;
-        }
-        self.applied[position] = true;
-        Ok(Applied::Accepted)
-    }
-
-    /// The number of chunks of the manifest not applied yet.
-    pub fn missing_chunks(&self) -> usize {
-        self.applied.iter().filter(|a| !**a).count()
-    }
-
-    /// Finishes the import once every chunk has been applied, returning the id of
-    /// the imported commit.
-    ///
-    /// Skeleton: nothing is written to `storage` yet.
-    pub fn finalize<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
-        self,
-        storage: &mut LvmtStorage<D, P>,
-    ) -> Result<CommitID> {
-        let _ = storage;
-        let missing = self.missing_chunks();
-        if missing > 0 {
-            return Err(SnapshotSyncError::Incomplete(missing).into());
-        }
-        Ok(self.manifest.header.commit_id)
     }
 }
 

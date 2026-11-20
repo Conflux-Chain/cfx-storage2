@@ -73,6 +73,10 @@ pub enum SnapshotSyncError {
     UnknownChunk,
     #[error("{0} chunks of the manifest have not been applied")]
     Incomplete(usize),
+    #[error("snapshot fails verification: {0}")]
+    Invalid(&'static str),
+    #[error("a snapshot can only be imported into an empty store")]
+    StoreNotEmpty,
 }
 
 impl From<DecodeError> for StorageError {

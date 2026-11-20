@@ -13,6 +13,7 @@ mod mmr;
 mod proof;
 mod snapshot;
 mod snapshot_export;
+mod snapshot_import;
 mod snapshot_sync;
 mod state_root;
 mod storage;
@@ -30,9 +31,9 @@ pub use proof::{
 };
 pub use snapshot::LvmtSnapshot;
 pub use snapshot_export::SnapshotExport;
+pub use snapshot_import::ImportSession;
 pub use snapshot_sync::{
-    Applied, ChunkId, ImportSession, Manifest, ManifestHeader, SnapshotChunk,
-    SNAPSHOT_FORMAT_VERSION,
+    Applied, ChunkId, Manifest, ManifestHeader, SnapshotChunk, SNAPSHOT_FORMAT_VERSION,
 };
 pub use state_root::{compute_state_root, StateRoot, EMPTY_AUTH_CHANGE_ROOT};
 pub use storage::{LvmtStore, LvmtStoreReader, PreparedCommit};

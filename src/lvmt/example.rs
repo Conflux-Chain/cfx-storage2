@@ -40,7 +40,7 @@ use crate::types::ValueEntry;
 pub struct LvmtStorage<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> {
     pub(super) historical_db: Arc<D>,
 
-    pending_db: Arc<P>,
+    pub(super) pending_db: Arc<P>,
 
     pub(super) key_value_cache: VersionedStoreCache<FlatKeyValue, P>,
     pub(super) amt_node_cache: VersionedStoreCache<AmtNodes, P>,

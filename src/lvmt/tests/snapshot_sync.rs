@@ -1,7 +1,9 @@
 //! The snapshot sync of an LVMT commit (`lvmt::snapshot_export`,
 //! `lvmt::snapshot_sync`): export a pending or historical commit from one store,
 //! check that the chunks carry every item of the commit with everything its
-//! anchor needs, import them in another store, and the errors on the way.
+//! anchor needs, import them in another store (which then holds the same state
+//! and goes on with the same state roots), refuse every kind of tampering, and
+//! the errors on the way.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -289,11 +291,14 @@ fn check_snapshot(sender: &Db, n: CommitID, manifest_bytes: &[u8], chunks: &[Vec
 
 /// Imports a snapshot, applying every chunk twice.
 fn import(receiver: &mut Db, manifest: &[u8], chunks: &[Vec<u8>]) -> CommitID {
-    let mut session = receiver.begin_import(manifest).unwrap();
+    let mut session = receiver.begin_import(manifest, &AMT).unwrap();
     assert_eq!(session.missing_chunks(), chunks.len());
     for chunk in chunks {
-        assert_eq!(session.apply_chunk(chunk).unwrap(), Applied::Accepted);
-        assert_eq!(session.apply_chunk(chunk).unwrap(), Applied::AlreadyApplied);
+        assert_eq!(session.apply_chunk(chunk, &AMT).unwrap(), Applied::Accepted);
+        assert_eq!(
+            session.apply_chunk(chunk, &AMT).unwrap(),
+            Applied::AlreadyApplied
+        );
     }
     assert_eq!(session.missing_chunks(), 0);
     session.finalize(receiver).unwrap()
@@ -467,31 +472,31 @@ fn test_lvmt_snapshot_sync_receiver_errors_and_deferral() {
         SnapshotSyncError::UnsupportedFormatVersion(0)
     );
     assert_eq!(
-        sync_err(receiver.begin_import(&bad_version)),
+        sync_err(receiver.begin_import(&bad_version, &AMT)),
         SnapshotSyncError::UnsupportedFormatVersion(0)
     );
     let truncated = &manifest_bytes[..manifest_bytes.len() - 1];
     assert_eq!(
-        sync_err(receiver.begin_import(truncated)),
+        sync_err(receiver.begin_import(truncated, &AMT)),
         SnapshotSyncError::Malformed("truncated")
     );
     let mut trailing = manifest_bytes.clone();
     trailing.push(0);
     assert_eq!(
-        sync_err(receiver.begin_import(&trailing)),
+        sync_err(receiver.begin_import(&trailing, &AMT)),
         SnapshotSyncError::Malformed("trailing bytes")
     );
     assert_eq!(
-        sync_err(receiver.begin_import(&chunks[0])),
+        sync_err(receiver.begin_import(&chunks[0], &AMT)),
         SnapshotSyncError::Malformed("kind")
     );
 
     // Unknown chunks and an incomplete import.
-    let mut session = receiver.begin_import(&manifest_bytes).unwrap();
+    let mut session = receiver.begin_import(&manifest_bytes, &AMT).unwrap();
     let mut bad_chunk = chunks[0].clone();
     bad_chunk[0] = 9;
     assert_eq!(
-        sync_err(session.apply_chunk(&bad_chunk)),
+        sync_err(session.apply_chunk(&bad_chunk, &AMT)),
         SnapshotSyncError::UnsupportedFormatVersion(9)
     );
     let unlisted = SnapshotChunk::Data {
@@ -501,10 +506,10 @@ fn test_lvmt_snapshot_sync_receiver_errors_and_deferral() {
         amt_versions: vec![],
     };
     assert_eq!(
-        sync_err(session.apply_chunk(&unlisted.to_bytes())),
+        sync_err(session.apply_chunk(&unlisted.to_bytes(), &AMT)),
         SnapshotSyncError::UnknownChunk
     );
-    session.apply_chunk(&chunks[0]).unwrap();
+    session.apply_chunk(&chunks[0], &AMT).unwrap();
     assert_eq!(
         sync_err(session.finalize(&mut receiver)),
         SnapshotSyncError::Incomplete(chunks.len() - 1)
@@ -538,28 +543,28 @@ fn test_lvmt_snapshot_sync_receiver_errors_and_deferral() {
         assert_eq!(SnapshotChunk::from_bytes(&chunk.to_bytes()).unwrap(), chunk);
     }
     manifest.chunks = vec![anchor(0).id(), anchor(1).id(), data.id()];
-    let mut session = receiver.begin_import(&manifest.to_bytes()).unwrap();
+    let mut session = receiver.begin_import(&manifest.to_bytes(), &AMT).unwrap();
     assert_eq!(
-        session.apply_chunk(&data.to_bytes()).unwrap(),
+        session.apply_chunk(&data.to_bytes(), &AMT).unwrap(),
         Applied::Deferred
     );
     assert_eq!(
-        session.apply_chunk(&anchor(1).to_bytes()).unwrap(),
+        session.apply_chunk(&anchor(1).to_bytes(), &AMT).unwrap(),
         Applied::Accepted
     );
     assert_eq!(
-        session.apply_chunk(&data.to_bytes()).unwrap(),
+        session.apply_chunk(&data.to_bytes(), &AMT).unwrap(),
         Applied::Deferred
     );
     assert_eq!(
-        session.apply_chunk(&anchor(0).to_bytes()).unwrap(),
+        session.apply_chunk(&anchor(0).to_bytes(), &AMT).unwrap(),
         Applied::Accepted
     );
-    assert_eq!(
-        session.apply_chunk(&data.to_bytes()).unwrap(),
-        Applied::Accepted
-    );
-    assert_eq!(session.finalize(&mut receiver).unwrap(), n);
+    // Once its anchors are in, the made-up data chunk is verified and refused.
+    assert!(matches!(
+        sync_err(session.apply_chunk(&data.to_bytes(), &AMT)),
+        SnapshotSyncError::Invalid(_)
+    ));
 
     // An anchor index out of range, and an anchor chunk of an unknown commit.
     let SnapshotChunk::Data {
@@ -577,9 +582,9 @@ fn test_lvmt_snapshot_sync_receiver_errors_and_deferral() {
         flat_kv_pairs,
         amt_versions: vec![(AmtId::root().child(7), 3, 1)],
     };
-    let mut session = receiver.begin_import(&manifest.to_bytes()).unwrap();
+    let mut session = receiver.begin_import(&manifest.to_bytes(), &AMT).unwrap();
     assert_eq!(
-        sync_err(session.apply_chunk(&out_of_range.to_bytes())),
+        sync_err(session.apply_chunk(&out_of_range.to_bytes(), &AMT)),
         SnapshotSyncError::Malformed("anchor index out of range")
     );
     manifest.chunks.push(ChunkId::Anchor {
@@ -587,7 +592,342 @@ fn test_lvmt_snapshot_sync_receiver_errors_and_deferral() {
         part: 0,
     });
     assert_eq!(
-        sync_err(receiver.begin_import(&manifest.to_bytes())),
+        sync_err(receiver.begin_import(&manifest.to_bytes(), &AMT)),
         SnapshotSyncError::Malformed("anchor chunk of an unknown commit")
     );
+}
+
+/// A key whose digest is all zeros but the last byte: these collide down to
+/// depth 6 (5 key slots per leaf), giving AMTs below depth 1.
+fn colliding_key(tail: u8) -> Box<[u8]> {
+    let mut digest = [0u8; 32];
+    digest[31] = tail;
+    [crate::lvmt::types::TEST_DIGEST_PREFIX, &digest[..]]
+        .concat()
+        .into()
+}
+
+/// A sender with a large first commit (including 26 colliding keys), small
+/// commits with overwrites and deletions, some confirmed; `N = main[4]` is
+/// pending.
+fn sender_for_import() -> (Db, Vec<CommitID>) {
+    let mut sender = new_db();
+    let mut chain = Chain::new();
+    let load = (0..3000u64)
+        .map(|i| (u64_to_boxed_u8(1_000_000 + i), Some(u64_to_boxed_u8(i))))
+        .chain((1..=26u8).map(|t| (colliding_key(t), Some(u64_to_boxed_u8(t as u64)))))
+        .collect();
+    let first = chain.commit_changes(&mut sender, None, load);
+    let main = chain.chain(&mut sender, Some(first), 6);
+    sender
+        .confirmed_pending_to_history_with_commit_id(main[2])
+        .unwrap();
+    (sender, main)
+}
+
+const IMPORT_BUDGET: usize = 4096;
+
+/// Every key, AMT node and slot allocation of `n`, and its state root.
+#[allow(clippy::type_complexity)]
+fn full_state(
+    db: &Db,
+    n: CommitID,
+) -> (
+    Vec<(Box<[u8]>, crate::lvmt::types::LvmtValue)>,
+    Vec<(AmtId, crate::lvmt::types::CurvePointWithVersion)>,
+    Vec<(AmtId, crate::lvmt::types::AllocationKeyInfo)>,
+    Option<crate::lvmt::StateRoot>,
+) {
+    let reader = db.as_reader().unwrap();
+    let keys = reader
+        .get_state(n, false)
+        .unwrap()
+        .iter_range(Box::from(&[][..]), None)
+        .unwrap()
+        .collect();
+    let amts = reader
+        .amt_node_reader()
+        .get_versioned_store(&n, false)
+        .unwrap()
+        .iter_range(AmtId::root(), None)
+        .unwrap()
+        .collect();
+    let slots = reader
+        .slot_alloc_reader()
+        .get_versioned_store(&n, false)
+        .unwrap()
+        .iter_range(AmtId::root(), None)
+        .unwrap()
+        .collect();
+    (keys, amts, slots, reader.get_state_root(n).unwrap())
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_import_matches_sender() {
+    let (mut sender, main) = sender_for_import();
+    let n = main[4];
+    let (manifest, chunks) = export_with(&sender, n, IMPORT_BUDGET);
+    let mut receiver = new_db();
+    assert_eq!(import(&mut receiver, &manifest, &chunks), n);
+
+    let state = full_state(&sender, n);
+    assert!(state.0.iter().any(|(_, v)| v.get_value().is_none()));
+    assert_eq!(full_state(&receiver, n), state);
+    {
+        let reader = receiver.as_reader().unwrap();
+        assert_eq!(reader.commit_height(n).unwrap(), 5);
+        assert!(!reader.is_newer_than_pending_root(5));
+    }
+    assert_eq!(
+        sync_err(receiver.begin_import(&manifest, &AMT)),
+        SnapshotSyncError::StoreNotEmpty
+    );
+
+    // The same commits on top of N give the same state roots on both sides.
+    let mut parent = n;
+    for round in 0..3u64 {
+        let id = CommitID::repeat_byte(0x70 + round as u8);
+        let changes = || {
+            vec![
+                (
+                    u64_to_boxed_u8(1_000_000 + round),
+                    Some(u64_to_boxed_u8(77)),
+                ),
+                (u64_to_boxed_u8(30), None),
+                (
+                    u64_to_boxed_u8(5_000_000 + round),
+                    Some(u64_to_boxed_u8(round)),
+                ),
+            ]
+            .into_iter()
+        };
+        let on_sender = sender
+            .as_manager()
+            .unwrap()
+            .commit(Some(parent), id, changes(), &AMT)
+            .unwrap();
+        let on_receiver = receiver
+            .as_manager()
+            .unwrap()
+            .commit(Some(parent), id, changes(), &AMT)
+            .unwrap();
+        assert_eq!(on_receiver, on_sender);
+        parent = id;
+    }
+    receiver
+        .confirmed_pending_to_history_with_commit_id(parent)
+        .unwrap();
+    assert_eq!(full_state(&receiver, parent), full_state(&sender, parent));
+}
+
+/// Applies a snapshot to an empty store, stopping at the first error.
+fn try_import(manifest: &[u8], chunks: &[Vec<u8>]) -> Result<CommitID> {
+    let mut receiver = new_db();
+    let mut session = receiver.begin_import(manifest, &AMT)?;
+    for chunk in chunks {
+        assert_ne!(session.apply_chunk(chunk, &AMT)?, Applied::Deferred);
+    }
+    session.finalize(&mut receiver)
+}
+
+fn assert_invalid(result: Result<CommitID>) {
+    match sync_err(result) {
+        SnapshotSyncError::Invalid(why) => eprintln!("refused: {why}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_import_refuses_tampering() {
+    let (sender, main) = sender_for_import();
+    let n = main[4];
+    let (manifest_bytes, chunks) = export_with(&sender, n, IMPORT_BUDGET);
+    try_import(&manifest_bytes, &chunks).unwrap();
+    let manifest = Manifest::from_bytes(&manifest_bytes).unwrap();
+    let decoded: Vec<SnapshotChunk> = chunks
+        .iter()
+        .map(|c| SnapshotChunk::from_bytes(c).unwrap())
+        .collect();
+
+    // Manifest.
+    let tamper_manifest = |f: &dyn Fn(&mut Manifest)| {
+        let mut m = manifest.clone();
+        f(&mut m);
+        try_import(&m.to_bytes(), &chunks)
+    };
+    assert_invalid(tamper_manifest(&|m| {
+        let i = m.root_leaf_versions.iter().position(|v| *v > 0).unwrap();
+        m.root_leaf_versions[i] += 1;
+    }));
+    assert_invalid(tamper_manifest(&|m| m.parent_mmr_peaks[0].0[0] ^= 1));
+    assert_invalid(tamper_manifest(&|m| m.state_root_parts.hroot.0[0] ^= 1));
+    assert_invalid(tamper_manifest(&|m| {
+        m.anchor_commits[0].2.auth_change_root.0[0] ^= 1;
+    }));
+    assert_invalid(tamper_manifest(&|m| {
+        m.mmr_nodes.pop();
+    }));
+    assert_invalid(tamper_manifest(&|m| {
+        let i = m
+            .chunks
+            .iter()
+            .position(|id| matches!(id, ChunkId::Data { .. }))
+            .unwrap();
+        m.chunks.remove(i);
+    }));
+    assert_invalid(tamper_manifest(&|m| {
+        let i = m
+            .chunks
+            .iter()
+            .position(|id| {
+                matches!(
+                    id,
+                    ChunkId::Anchor {
+                        commit_index: 0,
+                        part: 0
+                    }
+                )
+            })
+            .unwrap();
+        m.chunks.remove(i);
+    }));
+
+    // Chunks: replace chunk `i` by `f` of it.
+    let tamper_chunk = |i: usize, f: &dyn Fn(&mut SnapshotChunk)| {
+        let mut tampered = chunks.clone();
+        let mut chunk = decoded[i].clone();
+        f(&mut chunk);
+        tampered[i] = chunk.to_bytes();
+        try_import(&manifest_bytes, &tampered)
+    };
+    let anchor_index = |c: CommitID| {
+        manifest
+            .anchor_commits
+            .iter()
+            .position(|(id, _, _)| *id == c)
+            .unwrap() as u32
+    };
+    let first_anchor = 0;
+    assert_invalid(tamper_chunk(first_anchor, &|chunk| {
+        let SnapshotChunk::Anchor { nodes, .. } = chunk else {
+            unreachable!()
+        };
+        nodes.retain(|(k, _)| *k != AuthChangeKey::root());
+    }));
+    // The nodes of another commit's tree.
+    let other = decoded
+        .iter()
+        .find_map(|c| match c {
+            SnapshotChunk::Anchor {
+                commit_index: 1,
+                nodes,
+                ..
+            } => Some(nodes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_invalid(tamper_chunk(first_anchor, &|chunk| {
+        let SnapshotChunk::Anchor { nodes, .. } = chunk else {
+            unreachable!()
+        };
+        *nodes = other.clone();
+    }));
+
+    // Data: the chunk holding key 30 (written by main[2], overwritten by main[3]).
+    let key = u64_to_boxed_u8(30);
+    let (data_index, key_index) = decoded
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match c {
+            SnapshotChunk::Data { flat_kv_pairs, .. } => flat_kv_pairs
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .map(|j| (i, j)),
+            _ => None,
+        })
+        .unwrap();
+    let with_kv = |f: &dyn Fn(&mut Vec<(Box<[u8]>, crate::lvmt::types::LvmtValue, u32)>)| {
+        tamper_chunk(data_index, &|chunk| {
+            let SnapshotChunk::Data { flat_kv_pairs, .. } = chunk else {
+                unreachable!()
+            };
+            f(flat_kv_pairs);
+        })
+    };
+    assert_invalid(with_kv(&|kvs| {
+        kvs[key_index].1.value = Some(Box::from(&b"forged"[..]));
+    }));
+    assert_invalid(with_kv(&|kvs| kvs[key_index].1.version += 1));
+    assert_invalid(with_kv(&|kvs| {
+        kvs.remove(key_index);
+    }));
+    // A stale value: the one main[2] wrote, anchored in main[2]'s tree.
+    let stale = sender
+        .as_reader()
+        .unwrap()
+        .get(main[2], key.clone())
+        .unwrap()
+        .unwrap();
+    assert_ne!(stale, decoded_value(&decoded[data_index], key_index));
+    assert_invalid(with_kv(&|kvs| {
+        kvs[key_index].1 = stale.clone();
+        kvs[key_index].2 = anchor_index(main[2]);
+    }));
+    let with_amts = |f: &dyn Fn(&mut Vec<(AmtId, u64, u32)>)| {
+        tamper_chunk(data_index, &|chunk| {
+            let SnapshotChunk::Data { amt_versions, .. } = chunk else {
+                unreachable!()
+            };
+            f(amt_versions);
+        })
+    };
+    assert_invalid(with_amts(&|amts| amts[0].1 += 1));
+    assert_invalid(with_amts(&|amts| {
+        amts.pop();
+    }));
+
+    // AMTs below depth 1: the chunk of w0 = 0 holds the colliding keys.
+    let deep_index = decoded
+        .iter()
+        .position(|c| matches!(c, SnapshotChunk::Data { w0_start: 0, .. }))
+        .unwrap();
+    let with_deep_amts = |f: &dyn Fn(&mut Vec<(AmtId, u64, u32)>)| {
+        tamper_chunk(deep_index, &|chunk| {
+            let SnapshotChunk::Data { amt_versions, .. } = chunk else {
+                unreachable!()
+            };
+            assert!(amt_versions.iter().any(|(id, _, _)| id.len() == 5));
+            f(amt_versions);
+        })
+    };
+    let at_depth = |depth: usize| {
+        move |amts: &Vec<(AmtId, u64, u32)>| {
+            amts.iter()
+                .position(|(id, _, _)| id.len() == depth)
+                .unwrap()
+        }
+    };
+    // A deep AMT's version is slot 5 of its parent: the parent's commitment changes.
+    assert_invalid(with_deep_amts(&|amts| {
+        let i = at_depth(5)(amts);
+        amts[i].1 += 1;
+    }));
+    // A middle AMT left out: its child has no parent.
+    assert_invalid(with_deep_amts(&|amts| {
+        let i = at_depth(3)(amts);
+        amts.remove(i);
+    }));
+    // The deepest AMT left out: its keys have no AMT.
+    assert_invalid(with_deep_amts(&|amts| {
+        let deepest = amts.iter().map(|(id, _, _)| id.len()).max().unwrap();
+        let i = at_depth(deepest)(amts);
+        amts.remove(i);
+    }));
+}
+
+fn decoded_value(chunk: &SnapshotChunk, i: usize) -> crate::lvmt::types::LvmtValue {
+    match chunk {
+        SnapshotChunk::Data { flat_kv_pairs, .. } => flat_kv_pairs[i].1.clone(),
+        _ => unreachable!(),
+    }
 }
