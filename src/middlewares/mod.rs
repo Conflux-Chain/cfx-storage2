@@ -21,7 +21,7 @@ pub use versioned_flat_key_value::{
     primitives_clear_pending_schema, primitives_gc_until_height,
     primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, table_schema,
-    truncate_history_after, truncate_ids_after, BitmapValidationError, BootstrapError,
+    truncate_history_from, truncate_ids_from, BitmapValidationError, BootstrapError,
     DeferredSnapshot, HistoryIndexKey, PendingError, PendingKeyValueConfig, PushError,
     RecoveryError, SnapshotReadError, SnapshotView, TreeWithTracker, VersionedStore,
     VersionedStoreCache, VersionedStoreReader, CHANGE_ROOTS_PER_SNAPSHOT,

@@ -29,17 +29,25 @@
 //!   So a missing, extra or stale key or AMT changes a recomputed commitment,
 //!   or a version, and is refused.
 //!
-//! [`ImportSession::finalize`] writes every key-value and AMT node received at the height
-//! of its anchor commit, so that the commit a proof finds as the item's last
-//! writer is the one whose tree holds it. The anchor commits get their id rows,
-//! their state root parts ([`AnchorCommitTable`]) and their auth-change nodes;
-//! the root AMT and the slot allocations (rebuilt from the keys) are written at
-//! `N`, with `N`'s state root and MMR entry, and the MMR nodes the anchors' MMR
-//! proofs need ([`MmrNodeTable`]). Only `N`'s height and above are readable
-//! ([`ReadableRangeSchema`]): below it, the store holds only the items `N`
-//! needs. Then the store is reopened so that the next commit is a child of `N`.
-//!
-//! The session keeps the verified data in memory until `finalize`.
+//! Writing. [`LvmtStorage::begin_import`] records the import in the historical
+//! db ([`ImportMarker`]). Each verified chunk is written at once: an anchor
+//! chunk's nodes into the auth-change tree of its commit (the session keeps
+//! only the internal nodes and the item hashes of the leaf nodes, 32 bytes per
+//! item), a data chunk's key-values and AMT nodes at the heights of their
+//! anchor commits, so that the commit a proof finds as an item's last writer
+//! is the one whose tree holds it, and the slot allocations of its leaves at
+//! `N`. All of this is above the historical tip, where nothing refers to it;
+//! reads at the tip and the pending commits are not affected (a read at the
+//! tip that meets a version above it in a key's latest index record falls back
+//! to the lookup of an older version). [`ImportSession::finalize`] then
+//! writes, in one batch, the id rows of the anchor commits and of `N`, the root
+//! AMT at `N`, the anchor commits' state root parts ([`AnchorCommitTable`]),
+//! the MMR nodes their proofs need ([`MmrNodeTable`]), the readable ranges
+//! ([`ReadableRangeSchema`]: up to the base, and from `N`; the gap between
+//! holds only the items `N` needs), and removes the marker. A stop before that
+//! batch leaves the marker: opening the store removes everything above the base
+//! ([`LvmtStorage::abort_import`]). Then the pending part is dropped and the
+//! store reopened so that the next commit is a child of `N`.
 
 use std::{
     borrow::Cow,
@@ -50,8 +58,12 @@ use amt::AmtParams;
 use nonempty::NonEmpty;
 
 use crate::{
-    backends::{DatabaseTrait, HistoricalTableName, PendingTableName, WriteSchemaTrait},
-    errors::{Result, SnapshotSyncError},
+    backends::{
+        serde::{Decode, Encode},
+        DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, TableSchema,
+        WriteSchemaTrait,
+    },
+    errors::{DecResult, DecodeError, Result, SnapshotSyncError},
     lvmt::types::{AllocationKeyInfo, KEY_SLOT_SIZE},
     middlewares::{
         confirm_ids_to_history, confirm_maps_at_heights_to_history, confirm_maps_to_history,
@@ -75,8 +87,93 @@ use super::{
     types::{AmtId, AuthChangeKey, AuthChangeNode, CurvePoint, CurvePointWithVersion, LvmtValue},
 };
 
+/// The changed slots of an AMT: `(leaf, slot) → (old version, new version)`.
+type SlotChanges = BTreeMap<(u16, usize), (u64, u64)>;
+
+/// The new keys of a leaf, with their slots.
+type NewKeys = Vec<(u8, Box<[u8]>)>;
+
+/// Items to write, by the height they are written at.
+type ItemsByHeight<K, V> = BTreeMap<u64, HashMap<K, V>>;
+
 /// MMR nodes by `(level, index)`.
 type MmrNodes = Vec<((u32, u64), ethereum_types::H256)>;
+
+/// The import being written above the historical tip: its base (the tip) and
+/// `N`, with their heights. Written by [`LvmtStorage::begin_import`], removed
+/// in the batch that makes `N` readable; while it is there, the items written
+/// so far are above the tip and nothing refers to them, and opening the store
+/// removes them ([`LvmtStorage::abort_import`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportMarker {
+    pub base: Option<(CommitID, u64)>,
+    pub commit: (CommitID, u64),
+}
+
+impl Encode for ImportMarker {
+    fn encode(&self) -> Cow<[u8]> {
+        let mut out = vec![];
+        let mut push = |(id, height): (CommitID, u64)| {
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(&height.to_be_bytes());
+        };
+        push(self.commit);
+        if let Some(base) = self.base {
+            push(base);
+        }
+        Cow::Owned(out)
+    }
+}
+
+impl Decode for ImportMarker {
+    fn decode(input: &[u8]) -> DecResult<Cow<Self>> {
+        let pair = |b: &[u8]| {
+            (
+                CommitID::from_slice(&b[..32]),
+                u64::from_be_bytes(b[32..40].try_into().unwrap()),
+            )
+        };
+        match input.len() {
+            40 => Ok(Cow::Owned(Self {
+                base: None,
+                commit: pair(input),
+            })),
+            80 => Ok(Cow::Owned(Self {
+                base: Some(pair(&input[40..])),
+                commit: pair(input),
+            })),
+            _ => Err(DecodeError::IncorrectLength),
+        }
+    }
+}
+
+/// `0 → ImportMarker`, in the historical db.
+#[derive(Clone, Copy)]
+pub struct ImportInProgressTable;
+
+impl TableSchema for ImportInProgressTable {
+    type TableName = HistoricalTableName;
+    const NAME: HistoricalTableName = HistoricalTableName::ImportInProgress;
+    type Key = u64;
+    type Value = ImportMarker;
+}
+
+// Test hook: makes `ImportSession::finalize` stop (with an error) right after
+// its write number `n` (1: the pending db, 2: the historical db).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STOP_AFTER_WRITE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+fn stop_point(_n: u8) -> Result<()> {
+    #[cfg(test)]
+    if STOP_AFTER_WRITE.with(|s| s.get()) == Some(_n) {
+        return Err(StorageError::DbInitError(format!(
+            "stopped after write {_n}"
+        )));
+    }
+    Ok(())
+}
 
 /// Slot of an AMT leaf holding the version of the child AMT.
 const CHILD_SLOT: usize = 5;
@@ -169,7 +266,12 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// store's historical tip `L` (`None` for an empty store) and an ancestor of
     /// `N`; `N` goes on top of `L`, and the pending part is dropped at
     /// [`ImportSession::finalize`].
-    pub fn begin_import(&self, manifest: &[u8], pp: &AmtParams<PE>) -> Result<ImportSession> {
+    ///
+    /// An unfinished import is removed first. From here on, the chunks are
+    /// written as they are applied; until [`ImportSession::finalize`], a stop
+    /// (or [`LvmtStorage::abort_import`]) takes the store back to `L`.
+    pub fn begin_import(&mut self, manifest: &[u8], pp: &AmtParams<PE>) -> Result<ImportSession> {
+        self.abort_import()?;
         let manifest = Manifest::from_bytes(manifest)?;
         verify_manifest(&manifest, pp)?;
         self.check_base(&manifest)?;
@@ -211,15 +313,31 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             return Err(invalid("data chunks do not cover the w0 range once"));
         }
 
+        let marker = ImportMarker {
+            base: manifest.base,
+            commit: (manifest.header.commit_id, manifest.header.height),
+        };
+        let write_schema = D::write_schema();
+        write_schema.write::<ImportInProgressTable>((Cow::Owned(0), Some(Cow::Owned(marker))));
+        self.historical_db.commit(write_schema)?;
+
         Ok(ImportSession {
             applied: vec![false; manifest.chunks.len()],
             position,
             anchor_parts_missing: parts.iter().map(|p| p.len() as u32).collect(),
-            anchor_trees: vec![HashMap::new(); manifest.anchor_commits.len()],
-            key_values: vec![],
-            amt_nodes: vec![],
+            anchor_internal_nodes: vec![HashMap::new(); manifest.anchor_commits.len()],
+            anchor_items: vec![HashSet::new(); manifest.anchor_commits.len()],
             manifest,
         })
+    }
+
+    /// The import being written, if any.
+    pub(super) fn import_marker(&self) -> Result<Option<ImportMarker>> {
+        Ok(self
+            .historical_db
+            .view::<ImportInProgressTable>()?
+            .get(&0)?
+            .map(|m| m.into_owned()))
     }
 }
 
@@ -296,11 +414,13 @@ pub struct ImportSession {
     position: HashMap<ChunkId, usize>,
     /// Per anchor commit, the number of its anchor chunks not applied yet.
     anchor_parts_missing: Vec<u32>,
-    /// Per anchor commit, the verified nodes received so far.
-    anchor_trees: Vec<HashMap<AuthChangeKey, AuthChangeNode>>,
-    /// Verified items of the applied data chunks, with their anchor indices.
-    key_values: Vec<(Box<[u8]>, LvmtValue, u32)>,
-    amt_nodes: Vec<(AmtId, CurvePointWithVersion, u32)>,
+    /// Per anchor commit, the verified internal nodes received so far, to check
+    /// that the parts agree on the paths they share; the nodes themselves are
+    /// written when received.
+    anchor_internal_nodes: Vec<HashMap<AuthChangeKey, AuthChangeNode>>,
+    /// Per anchor commit, the item hashes of the verified leaf nodes received:
+    /// the items known to be in its tree (32 bytes each).
+    anchor_items: Vec<HashSet<ethereum_types::H256>>,
 }
 
 impl ImportSession {
@@ -347,7 +467,7 @@ impl ImportSession {
                 commit_index,
                 nodes,
                 ..
-            } => self.apply_anchor(commit_index, nodes)?,
+            } => self.apply_anchor(storage, commit_index, nodes)?,
             SnapshotChunk::Data {
                 w0_start,
                 w0_end,
@@ -359,8 +479,9 @@ impl ImportSession {
         Ok(Applied::Accepted)
     }
 
-    fn apply_anchor(
+    fn apply_anchor<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
         &mut self,
+        storage: &LvmtStorage<D, P>,
         commit_index: u32,
         nodes: Vec<(AuthChangeKey, AuthChangeNode)>,
     ) -> Result<()> {
@@ -385,33 +506,35 @@ impl ImportSession {
                 }
             }
         }
-        let tree = &mut self.anchor_trees[index];
+        let internal = &self.anchor_internal_nodes[index];
         for (key, node) in &part {
-            if tree.get(key).is_some_and(|known| known != node) {
+            if internal.get(key).is_some_and(|known| known != node) {
                 return Err(invalid("a node differs between anchor parts"));
             }
         }
-        tree.extend(part);
+
+        let c = self.manifest.anchor_commits[index].0;
+        let write_schema = P::write_schema();
+        KeyValueStoreBulks::new(storage.pending_db.view::<AuthChangeTable>()?).commit(
+            c,
+            part.iter().map(|(k, v)| (*k, Some(v.clone()))),
+            &write_schema,
+        )?;
+        storage.pending_db.commit(write_schema)?;
+        for (key, node) in part {
+            if node.is_leaf() {
+                self.anchor_items[index].extend(node.hashes().iter().copied());
+            } else {
+                self.anchor_internal_nodes[index].insert(key, node);
+            }
+        }
         self.anchor_parts_missing[index] -= 1;
         Ok(())
     }
 
     /// Whether `item` is in the received nodes of anchor commit `anchor`.
     fn anchored(&self, anchor: u32, item: &ethereum_types::H256) -> bool {
-        let tree = &self.anchor_trees[anchor as usize];
-        let mut key = AuthChangeKey::root();
-        loop {
-            let Some(node) = tree.get(&key) else {
-                return false;
-            };
-            if node.is_leaf() {
-                return node.hashes().contains(item);
-            }
-            match node.child_for(item) {
-                Some(child) => key = key.child(child),
-                None => return false,
-            }
-        }
+        self.anchor_items[anchor as usize].contains(item)
     }
 
     /// Verifies the items of a data chunk: every key and non-root AMT of the
@@ -488,7 +611,7 @@ impl ImportSession {
         }
 
         // Per sent AMT, the changed slots: (leaf, slot) → (old, new version).
-        let mut changes: BTreeMap<AmtId, BTreeMap<(u16, usize), (u64, u64)>> =
+        let mut changes: BTreeMap<AmtId, SlotChanges> =
             amts.keys().map(|id| (*id, BTreeMap::new())).collect();
         for (amt_id, (version, _)) in &amts {
             if amt_id.len() > 1 {
@@ -501,7 +624,7 @@ impl ImportSession {
                     .insert((index, CHILD_SLOT), (old, *version));
             }
         }
-        let mut new_keys: BTreeMap<AmtId, Vec<u8>> = BTreeMap::new();
+        let mut new_keys: BTreeMap<AmtId, NewKeys> = BTreeMap::new();
         for (key, value, anchor) in &flat_kv_pairs {
             let digest = super::types::key_digest(key);
             if !in_range(u16::from_be_bytes([digest[0], digest[1]])) {
@@ -534,7 +657,7 @@ impl ImportSession {
                 new_keys
                     .entry(amt_id.child(node_index))
                     .or_default()
-                    .push(slot);
+                    .push((slot, key.clone()));
             }
             let amt_changes = changes
                 .get_mut(&amt_id)
@@ -550,19 +673,30 @@ impl ImportSession {
             }
         }
         // New keys take the next free slots of their leaf, in order.
+        let mut allocations = HashMap::with_capacity(new_keys.len());
         for (node_id, mut slots) in new_keys {
-            let taken = match &local_slots {
-                Some(view) => view.get(&node_id)?.map_or(0, |info| info.keys().len()),
-                None => 0,
+            let local = match &local_slots {
+                Some(view) => view.get(&node_id)?,
+                None => None,
             };
+            let taken = local.as_ref().map_or(0, |info| info.keys().len());
             slots.sort();
             if slots
                 .iter()
                 .enumerate()
-                .any(|(i, slot)| *slot as usize != taken + i)
+                .any(|(i, (slot, _))| *slot as usize != taken + i)
             {
                 return Err(invalid("gap in the allocated slots of a leaf"));
             }
+            let mut keys = slots.into_iter().map(|(_, key)| key);
+            let mut info = match local {
+                Some(info) => info,
+                None => AllocationKeyInfo::first(keys.next().expect("a new key")),
+            };
+            for key in keys {
+                info = info.with_next(key);
+            }
+            allocations.insert(node_id, info);
         }
 
         let mut amt_nodes = Vec::with_capacity(amts.len());
@@ -585,8 +719,46 @@ impl ImportSession {
             amt_nodes.push((amt_id, point, anchor));
         }
 
-        self.amt_nodes.extend(amt_nodes);
-        self.key_values.extend(flat_kv_pairs);
+        drop((local_amts, local_keys, local_slots));
+
+        // Verified: written now, each item at its anchor commit's height and
+        // the slot allocations at N, all above the tip.
+        let anchor_height = |anchor: u32| self.manifest.anchor_commits[anchor as usize].1;
+        let mut key_values: ItemsByHeight<Box<[u8]>, LvmtValue> = BTreeMap::new();
+        for (key, value, anchor) in flat_kv_pairs {
+            key_values
+                .entry(anchor_height(anchor))
+                .or_default()
+                .insert(key, value);
+        }
+        let mut amts_by_height: ItemsByHeight<AmtId, CurvePointWithVersion> = BTreeMap::new();
+        for (amt_id, point, anchor) in amt_nodes {
+            amts_by_height
+                .entry(anchor_height(anchor))
+                .or_default()
+                .insert(amt_id, point);
+        }
+        let db = storage.historical_db.clone();
+        let write_schema = D::write_schema();
+        confirm_maps_at_heights_to_history::<D, FlatKeyValue>(
+            db.clone(),
+            key_values,
+            &write_schema,
+        )?;
+        confirm_maps_at_heights_to_history::<D, AmtNodes>(
+            db.clone(),
+            amts_by_height,
+            &write_schema,
+        )?;
+        if !allocations.is_empty() {
+            confirm_maps_to_history::<D, SlotAllocations>(
+                db.clone(),
+                self.manifest.header.height,
+                NonEmpty::new(allocations),
+                &write_schema,
+            )?;
+        }
+        db.commit(write_schema)?;
         Ok(())
     }
 
@@ -595,9 +767,10 @@ impl ImportSession {
         self.applied.iter().filter(|a| !**a).count()
     }
 
-    /// Writes the imported commit once every chunk has been applied, each item
-    /// at its anchor commit's height (see the module docs), and reopens
-    /// `storage` on it; returns the commit id. The next commit goes on top of it.
+    /// Makes the imported commit readable once every chunk has been applied
+    /// (their items are written already, see the module docs) and reopens
+    /// `storage` on it; returns the commit id. The next commit goes on top of
+    /// it.
     pub fn finalize<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
         self,
         storage: &mut LvmtStorage<D, P>,
@@ -605,6 +778,13 @@ impl ImportSession {
         let missing = self.missing_chunks();
         if missing > 0 {
             return Err(SnapshotSyncError::Incomplete(missing).into());
+        }
+        let marker = ImportMarker {
+            base: self.manifest.base,
+            commit: (self.manifest.header.commit_id, self.manifest.header.height),
+        };
+        if storage.import_marker()? != Some(marker) {
+            return Err(SnapshotSyncError::ImportNotInProgress.into());
         }
         let base_path = storage.check_base(&self.manifest)?;
         let Manifest {
@@ -617,88 +797,34 @@ impl ImportSession {
             ..
         } = self.manifest;
         let (n, height) = (header.commit_id, header.height);
-        let base_height = base.map(|(_, h)| h);
         let pending = storage.key_value_cache.pending_commit_ids();
+        let base_range = match base {
+            Some((l, l_height)) => Some((
+                l_height,
+                storage
+                    .as_reader()?
+                    .readable_range_of(&l)?
+                    .ok_or(StorageError::StateUnavailable(l))?
+                    .0,
+            )),
+            None => None,
+        };
 
-        // Slot allocations, rebuilt from the keys on top of the base's.
-        let mut slots: BTreeMap<AmtId, BTreeMap<u8, Box<[u8]>>> = BTreeMap::new();
-        for (key, value, _) in &self.key_values {
-            let (amt_id, node_index, slot) = value.allocation.amt_info(key);
-            slots
-                .entry(amt_id.child(node_index))
-                .or_default()
-                .insert(slot, key.clone());
-        }
-        let mut allocations = HashMap::with_capacity(slots.len());
-        let base_range_start;
-        {
-            let reader = storage.as_reader()?;
-            let local_view = match base {
-                Some((l, _)) => Some(reader.slot_alloc_reader().get_versioned_store(&l, false)?),
-                None => None,
-            };
-            for (node_id, received) in slots {
-                let local: Vec<Box<[u8]>> = match &local_view {
-                    Some(view) => view
-                        .get(&node_id)?
-                        .map(|info| info.keys().to_vec())
-                        .unwrap_or_default(),
-                    None => vec![],
-                };
-                let mut keys = local.clone();
-                for (slot, key) in received {
-                    let slot = slot as usize;
-                    if slot < local.len() {
-                        if local[slot] != key {
-                            return Err(invalid("a key in the slot of another key"));
-                        }
-                    } else if slot == keys.len() {
-                        keys.push(key);
-                    } else {
-                        return Err(invalid("gap in the allocated slots of a leaf"));
-                    }
-                }
-                if keys.len() == local.len() {
-                    continue;
-                }
-                let mut keys = keys.into_iter();
-                let first = AllocationKeyInfo::first(keys.next().expect("a leaf with keys"));
-                allocations.insert(node_id, keys.fold(first, |info, key| info.with_next(key)));
-            }
-            base_range_start = match base {
-                Some((l, _)) => Some(
-                    reader
-                        .readable_range_of(&l)?
-                        .ok_or(StorageError::StateUnavailable(l))?
-                        .0,
-                ),
-                None => None,
-            };
-        }
-
-        // Pending db first: rows nothing refers to until N is in the historical part.
+        // Pending db first: rows nothing refers to until N is readable.
         let pending_db = storage.pending_db.clone();
         let pending_write_schema = P::write_schema();
         pending_write_schema
             .write::<StateRootTable>((Cow::Owned(n), Some(Cow::Owned(header.state_root))));
         let mmr_entry = MmrEntry::append(&parent_mmr_peaks, height, &header.state_root);
         pending_write_schema.write::<MmrTable>((Cow::Owned(n), Some(Cow::Owned(mmr_entry))));
-        let auth_changes = KeyValueStoreBulks::new(pending_db.view::<AuthChangeTable>()?);
-        for ((c, _, _), tree) in anchor_commits.iter().zip(self.anchor_trees) {
-            auth_changes.commit(
-                *c,
-                tree.into_iter().map(|(k, v)| (k, Some(v))),
-                &pending_write_schema,
-            )?;
-        }
         pending_db.commit(pending_write_schema)?;
+        stop_point(1)?;
 
-        // Historical part. Every item above the base at the height of its anchor
-        // commit, which gets its id rows; the root AMT and the slot allocations
-        // (not in any auth-change tree) at N. Readable: up to the base, and N.
+        // Historical part, in one batch: the id rows of the anchor commits and
+        // N, the root AMT at N, the two small tables, the readable ranges (up to
+        // the base, and N), and the end of the import.
         let historical_db = storage.historical_db.clone();
         let historical_write_schema = D::write_schema();
-        let anchor_height = |anchor: u32| anchor_commits[anchor as usize].1;
         let mut ids: Vec<(u64, CommitID)> =
             anchor_commits.iter().map(|(c, h, _)| (*h, *c)).collect();
         if !ids.iter().any(|(_, c)| *c == n) {
@@ -712,38 +838,13 @@ impl ImportSession {
                 &historical_write_schema,
             )?;
         }
-        let mut key_values: BTreeMap<u64, HashMap<Box<[u8]>, LvmtValue>> = BTreeMap::new();
-        for (key, value, anchor) in self.key_values {
-            key_values
-                .entry(anchor_height(anchor))
-                .or_default()
-                .insert(key, value);
-        }
-        confirm_maps_at_heights_to_history::<D, FlatKeyValue>(
-            historical_db.clone(),
-            key_values,
-            &historical_write_schema,
-        )?;
-        let mut amt_nodes: BTreeMap<u64, HashMap<AmtId, CurvePointWithVersion>> = BTreeMap::new();
-        for (amt_id, point, anchor) in self.amt_nodes {
-            amt_nodes
-                .entry(anchor_height(anchor))
-                .or_default()
-                .insert(amt_id, point);
-        }
-        amt_nodes
-            .entry(height)
-            .or_default()
-            .insert(AmtId::root(), state_root_parts.root_commitment);
-        confirm_maps_at_heights_to_history::<D, AmtNodes>(
-            historical_db.clone(),
-            amt_nodes,
-            &historical_write_schema,
-        )?;
-        confirm_maps_to_history::<D, SlotAllocations>(
+        confirm_maps_to_history::<D, AmtNodes>(
             historical_db.clone(),
             height,
-            NonEmpty::new(allocations),
+            NonEmpty::new(HashMap::from([(
+                AmtId::root(),
+                state_root_parts.root_commitment,
+            )])),
             &historical_write_schema,
         )?;
         for (c, _, parts) in &anchor_commits {
@@ -759,13 +860,15 @@ impl ImportSession {
                 Some(Cow::Owned(hash)),
             ));
         }
-        if let (Some(l_height), Some(start)) = (base_height, base_range_start) {
+        if let Some((l_height, start)) = base_range {
             historical_write_schema
                 .write::<ReadableRangeSchema>((Cow::Owned(l_height), Some(Cow::Owned(start))));
         }
         historical_write_schema
             .write::<ReadableRangeSchema>((Cow::Owned(u64::MAX), Some(Cow::Owned(height))));
+        historical_write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
         historical_db.commit(historical_write_schema)?;
+        stop_point(2)?;
 
         // Drop the pending part, but N's rows and the auth-change trees of the
         // pending commits that are anchors (in the gap now, like the others),
@@ -773,5 +876,15 @@ impl ImportSession {
         let anchors = anchor_commits.iter().map(|(c, _, _)| *c).collect();
         storage.discard_pending_part(pending, &HashSet::from([n]), &anchors)?;
         Ok(n)
+    }
+
+    /// Gives up the import: the store goes back to its base, see
+    /// [`LvmtStorage::abort_import`].
+    pub fn abort<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
+        self,
+        storage: &mut LvmtStorage<D, P>,
+    ) -> Result<()> {
+        storage.abort_import()?;
+        Ok(())
     }
 }

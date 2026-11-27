@@ -116,7 +116,18 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// - If `pending_db` is not empty, it attempts to recover the state from it.
     /// - If recovery fails, it automatically falls back to bootstrap mode: clearing the `pending_db`
     ///   and re-initializing it. In this case, all unconfirmed commits in the `pending_db` will be lost.
+    ///
+    /// An import that did not finish (stopped while its chunks were written) is
+    /// then removed: the store goes back to the import's base.
     pub fn new(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+        let mut storage = Self::open(historical_db, pending_db)?;
+        if storage.abort_import()? {
+            log::warn!("removed an import that did not finish");
+        }
+        Ok(storage)
+    }
+
+    fn open(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
         if Self::is_pending_db_empty(&pending_db)? {
             // Scenario 1: The pending_db is empty, so initialize directly using the 'from_empty' logic.
             Self::from_empty_pending(historical_db, pending_db)

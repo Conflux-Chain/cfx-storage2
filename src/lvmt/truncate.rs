@@ -1,6 +1,7 @@
 //! Truncating the historical part of an LVMT store to a height: going back to
 //! the common ancestor when the local history is on another fork than an
-//! imported commit, or to the base of an import that did not finish.
+//! imported commit, or to the base of an import that did not finish
+//! ([`LvmtStorage::abort_import`]).
 //!
 //! The historical part is one chain indexed by height, and every change row
 //! starts with its history number, so the changes above the target are found
@@ -13,8 +14,8 @@ use crate::{
     backends::{DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, WriteSchemaTrait},
     errors::Result,
     middlewares::{
-        height_to_history_number, readable_range_containing, truncate_history_after,
-        truncate_ids_after, CommitID, ReadableRangeSchema,
+        height_to_history_number, readable_range_containing, truncate_history_from,
+        truncate_ids_from, CommitID, ReadableRangeSchema,
     },
     StorageError,
 };
@@ -23,6 +24,7 @@ use super::{
     checkpoint::RootLeafCheckpointTable,
     example::LvmtStorage,
     mmr::{creating_leaf, MmrNodeTable, MmrTable},
+    snapshot_import::ImportInProgressTable,
     state_root::{AnchorCommitTable, StateRootTable},
     storage::delete_discarded_commit_rows,
     table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
@@ -31,8 +33,8 @@ use super::{
 
 impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> LvmtStorage<D, P> {
     /// Truncates the historical part to `height`: the commit at `height`
-    /// becomes the historical tip, everything above it (historical and pending)
-    /// is removed, and the store is reopened on it.
+    /// becomes the historical tip, everything above it (historical and pending,
+    /// and an import being written) is removed, and the store is reopened on it.
     ///
     /// The state at `height` must be readable (not in the gap below an imported
     /// commit). Costs time linear in the changes removed.
@@ -42,7 +44,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// that nothing refers to; on the next open the pending part no longer
     /// matches the historical tip and is rebuilt empty.
     pub fn truncate_history(&mut self, height: u64) -> Result<()> {
-        let (target, tip_height, pending) = {
+        {
             let reader = self.as_reader()?;
             let (tip, tip_height) = reader
                 .historical_tip()?
@@ -56,71 +58,82 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             if !reader.query_commit_existence(&target)? {
                 return Err(StorageError::StateUnavailable(target));
             }
-            (
-                target,
-                tip_height,
-                self.key_value_cache.pending_commit_ids(),
-            )
-        };
+        }
+        self.remove_history_from(Some(height))
+    }
 
+    /// Removes the unfinished import being written, if any (see
+    /// [`super::snapshot_import`]): the store goes back to the import's base,
+    /// or to empty. Returns whether there was one. Run when the store is opened.
+    pub fn abort_import(&mut self) -> Result<bool> {
+        let Some(marker) = self.import_marker()? else {
+            return Ok(false);
+        };
+        self.remove_history_from(marker.base.map(|(_, height)| height))?;
+        Ok(true)
+    }
+
+    /// Removes everything above `keep` (`None`: everything), see
+    /// [`Self::truncate_history`]; the target's readable range becomes the open
+    /// one at the top.
+    fn remove_history_from(&mut self, keep: Option<u64>) -> Result<()> {
+        let pending = self.key_value_cache.pending_commit_ids();
+        let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
         let db = self.historical_db.clone();
         let write_schema = D::write_schema();
-        let mut removed = vec![];
-        if height < tip_height {
-            truncate_history_after::<D, FlatKeyValue>(
-                db.clone(),
-                height,
-                Box::from(&[][..]),
-                &write_schema,
-            )?;
-            truncate_history_after::<D, AmtNodes>(
-                db.clone(),
-                height,
-                AmtId::root(),
-                &write_schema,
-            )?;
-            truncate_history_after::<D, SlotAllocations>(
-                db.clone(),
-                height,
-                AmtId::root(),
-                &write_schema,
-            )?;
-            removed = truncate_ids_after::<D>(db.clone(), height, &write_schema)?;
-            for commit in &removed {
-                write_schema.write::<AnchorCommitTable>((Cow::Owned(*commit), None));
-            }
-            for item in db.view::<MmrNodeTable>()?.iter_from_start()? {
-                let (key, _) = item?;
-                if creating_leaf(key.0, key.1) > height {
-                    write_schema.write::<MmrNodeTable>((Cow::Owned(*key), None));
-                }
-            }
-            let checkpoints = db.view::<RootLeafCheckpointTable>()?;
-            for item in checkpoints.iter(&(height_to_history_number(height) + 1))? {
-                let (n, _) = item?;
-                write_schema.write::<RootLeafCheckpointTable>((Cow::Owned(*n), None));
+        truncate_history_from::<D, FlatKeyValue>(
+            db.clone(),
+            first,
+            Box::from(&[][..]),
+            &write_schema,
+        )?;
+        truncate_history_from::<D, AmtNodes>(db.clone(), first, AmtId::root(), &write_schema)?;
+        truncate_history_from::<D, SlotAllocations>(
+            db.clone(),
+            first,
+            AmtId::root(),
+            &write_schema,
+        )?;
+        let removed = truncate_ids_from::<D>(db.clone(), first, &write_schema)?;
+        for commit in &removed {
+            write_schema.write::<AnchorCommitTable>((Cow::Owned(*commit), None));
+        }
+        for item in db.view::<MmrNodeTable>()?.iter_from_start()? {
+            let (key, _) = item?;
+            if creating_leaf(key.0, key.1) >= first {
+                write_schema.write::<MmrNodeTable>((Cow::Owned(*key), None));
             }
         }
-        // The readable range of the target becomes the open one at the top.
+        let checkpoints = db.view::<RootLeafCheckpointTable>()?;
+        for item in checkpoints.iter(&first)? {
+            let (n, _) = item?;
+            write_schema.write::<RootLeafCheckpointTable>((Cow::Owned(*n), None));
+        }
         let ranges = db.view::<ReadableRangeSchema>()?;
-        if ranges.iter_from_start()?.next().is_some() {
-            let (start, _) = readable_range_containing(&*ranges, height)?
-                .ok_or(StorageError::StateUnavailable(target))?;
-            for item in ranges.iter(&height)? {
-                let (end, _) = item?;
-                write_schema.write::<ReadableRangeSchema>((Cow::Owned(*end), None));
+        let mut open_from = None;
+        if let Some(height) = keep {
+            if ranges.iter_from_start()?.next().is_some() {
+                let (start, _) = readable_range_containing(&*ranges, height)?
+                    .ok_or(StorageError::ConsistencyCheckFailure)?;
+                open_from = Some(start);
             }
+        }
+        for item in ranges.iter(&keep.unwrap_or(0))? {
+            let (end, _) = item?;
+            write_schema.write::<ReadableRangeSchema>((Cow::Owned(*end), None));
+        }
+        if let Some(start) = open_from {
             write_schema
                 .write::<ReadableRangeSchema>((Cow::Owned(u64::MAX), Some(Cow::Owned(start))));
         }
+        write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
         db.commit(write_schema)?;
 
         self.discard_pending_part(
             pending.into_iter().chain(removed),
             &HashSet::new(),
             &HashSet::new(),
-        )?;
-        Ok(())
+        )
     }
 
     /// Deletes the per-commit rows in the pending db of `commits` (state root,

@@ -1616,3 +1616,135 @@ fn test_lvmt_snapshot_sync_incremental_import_of_deep_changes() {
     assert!(deep_left_out);
     assert_invalid(try_import_onto_base(&main, &manifest, &chunks));
 }
+
+/// Where an import is stopped in [`test_lvmt_snapshot_sync_import_survives_a_stop`].
+#[derive(Debug, Clone, Copy)]
+enum Stop {
+    AfterBegin,
+    AfterChunks(usize),
+    InFinalizeAfterWrite(u8),
+}
+
+/// Imports `(manifest, chunks)` into `receiver`, stopped at `stop`, then opens
+/// the store again from its databases.
+fn import_stopped(receiver: Db, manifest: &[u8], chunks: &[Vec<u8>], stop: Stop) -> Db {
+    let mut receiver = receiver;
+    let mut session = receiver.begin_import(manifest, &AMT).unwrap();
+    let applied = match stop {
+        Stop::AfterBegin => 0,
+        Stop::AfterChunks(k) => k,
+        Stop::InFinalizeAfterWrite(_) => chunks.len(),
+    };
+    for chunk in &chunks[..applied] {
+        session.apply_chunk(&receiver, chunk, &AMT).unwrap();
+    }
+    if let Stop::InFinalizeAfterWrite(n) = stop {
+        crate::lvmt::snapshot_import::STOP_AFTER_WRITE.with(|s| s.set(Some(n)));
+        assert!(session.finalize(&mut receiver).is_err());
+        crate::lvmt::snapshot_import::STOP_AFTER_WRITE.with(|s| s.set(None));
+    }
+    let (historical, pending) = (receiver.historical_db.clone(), receiver.pending_db.clone());
+    drop(receiver);
+    Db::new(historical, pending).unwrap()
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_import_survives_a_stop() {
+    let (sender, main) = sender_for_import();
+    let n = main[4];
+    let l = (main[1], 2);
+    let (incremental, incremental_chunks) = export_on(&sender, n, Some(l));
+    let (full, full_chunks) = export_with(&sender, n, IMPORT_BUDGET);
+    let at_l = full_state(&sender, main[1]);
+
+    // While the chunks are written above the tip, the state at the tip and at
+    // the pending commit on it reads as before.
+    {
+        let mut receiver = receiver_at_base(&main);
+        let pending_before = full_state(&receiver, main[2]);
+        let mut session = receiver.begin_import(&incremental, &AMT).unwrap();
+        for chunk in &incremental_chunks {
+            session.apply_chunk(&receiver, chunk, &AMT).unwrap();
+        }
+        assert_eq!(full_state(&receiver, main[1]), at_l);
+        assert_eq!(full_state(&receiver, main[2]), pending_before);
+        assert!(!receiver
+            .as_reader()
+            .unwrap()
+            .query_commit_existence(&n)
+            .unwrap());
+        session.finalize(&mut receiver).unwrap();
+        assert_eq!(full_state(&receiver, n), full_state(&sender, n));
+    }
+
+    let half = incremental_chunks.len() / 2;
+    for stop in [
+        Stop::AfterBegin,
+        Stop::AfterChunks(half),
+        Stop::AfterChunks(incremental_chunks.len()),
+        Stop::InFinalizeAfterWrite(1),
+        Stop::InFinalizeAfterWrite(2),
+    ] {
+        // Onto the tip: back at L, or done.
+        let mut receiver = import_stopped(
+            receiver_at_base(&main),
+            &incremental,
+            &incremental_chunks,
+            stop,
+        );
+        let done = matches!(stop, Stop::InFinalizeAfterWrite(2));
+        let r = receiver.as_reader().unwrap();
+        if done {
+            assert_eq!(r.historical_tip().unwrap(), Some((n, 5)), "{stop:?}");
+        } else {
+            assert_eq!(r.historical_tip().unwrap(), Some(l), "{stop:?}");
+            assert!(!r.query_commit_existence(&n).unwrap());
+            // Opening removed what the import had written above the tip.
+            for h in 3..=5 {
+                let changes = r
+                    .key_value_reader()
+                    .get_historical_changes_by_number(h, Box::from(&[][..]))
+                    .unwrap();
+                assert!(changes.is_empty(), "{stop:?}: changes at {h}");
+            }
+            drop(r);
+            assert_eq!(receiver.import_marker().unwrap(), None);
+            assert_eq!(full_state(&receiver, main[1]), at_l, "{stop:?}");
+            assert_eq!(import(&mut receiver, &incremental, &incremental_chunks), n);
+        }
+        assert_eq!(full_state(&receiver, n), full_state(&sender, n), "{stop:?}");
+        assert_same_proofs(&sender, &receiver, n);
+
+        // Into an empty store: back to empty, or done.
+        let mut receiver = import_stopped(new_db(), &full, &full_chunks, stop);
+        let tip = receiver.as_reader().unwrap().historical_tip().unwrap();
+        if done {
+            assert_eq!(tip, Some((n, 5)), "{stop:?}");
+        } else {
+            assert_eq!(tip, None, "{stop:?}");
+            assert_eq!(receiver.import_marker().unwrap(), None);
+            let changes = receiver
+                .as_reader()
+                .unwrap()
+                .key_value_reader()
+                .get_historical_changes_by_number(0, Box::from(&[][..]))
+                .unwrap();
+            assert!(changes.is_empty(), "{stop:?}");
+            assert_eq!(import(&mut receiver, &full, &full_chunks), n);
+        }
+        assert_eq!(full_state(&receiver, n), full_state(&sender, n), "{stop:?}");
+    }
+
+    // A session whose import was given up is refused at finalize.
+    let mut receiver = receiver_at_base(&main);
+    let mut session = receiver.begin_import(&incremental, &AMT).unwrap();
+    for chunk in &incremental_chunks {
+        session.apply_chunk(&receiver, chunk, &AMT).unwrap();
+    }
+    assert!(receiver.abort_import().unwrap());
+    assert_eq!(
+        sync_err(session.finalize(&mut receiver)),
+        SnapshotSyncError::ImportNotInProgress
+    );
+    assert_eq!(full_state(&receiver, main[1]), at_l);
+}

@@ -292,7 +292,12 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
         is_latest: bool,
     ) -> Result<Option<T::Value>> {
         if is_latest {
-            get_versioned_key_latest(query_version_number, key, &self.history_index_table)
+            get_versioned_key_latest(
+                query_version_number,
+                key,
+                &self.history_index_table,
+                &self.change_history_table,
+            )
         } else {
             get_versioned_key_previous(
                 query_version_number,
@@ -519,7 +524,12 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         is_latest: bool,
     ) -> Result<Option<T::Value>> {
         if is_latest {
-            get_versioned_key_latest(query_version_number, key, &self.history_index_table)
+            get_versioned_key_latest(
+                query_version_number,
+                key,
+                &self.history_index_table,
+                &self.change_history_table,
+            )
         } else {
             get_versioned_key_previous(
                 query_version_number,
@@ -540,18 +550,23 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
 //   we can always obtain the value from the lastest record.
 // - If the latest record does not exists, then there is no record for this key.
 // Therefore, there is no need to view previous records.
-fn get_versioned_key_latest<T: VersionedKeyValueSchema>(
+//
+// While an import is written above the historical tip (see the LVMT snapshot
+// sync), the latest record of a key it wrote has versions above the tip: then
+// the value is found as for a previous version.
+fn get_versioned_key_latest<'db, T: VersionedKeyValueSchema>(
     latest_version_number: HistoryNumber,
     key: &T::Key,
-    history_index_table: &TableReader<'_, HistoryIndicesTable<T>>,
+    history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
+    change_history_table: &KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
 ) -> Result<Option<T::Value>> {
-    let range_query_key = HistoryIndexKey(key.clone(), LATEST);
-    match history_index_table.get(&range_query_key)? {
-        Some(history_indices) => history_indices
-            .into_owned()
-            .get_latest_value(latest_version_number),
-        None => Ok(None),
-    }
+    Ok(get_versioned_key_latest_with_version(
+        latest_version_number,
+        key,
+        history_index_table,
+        change_history_table,
+    )?
+    .and_then(|(_, value)| value))
 }
 
 /// Returns the value for the key at the maximum version_number such that
@@ -601,20 +616,35 @@ fn get_versioned_key_previous<'db, T: VersionedKeyValueSchema>(
 
 /// Like [`get_versioned_key_latest`], but also returns the history number at which
 /// the returned value was written.
-fn get_versioned_key_latest_with_version<T: VersionedKeyValueSchema>(
+fn get_versioned_key_latest_with_version<'db, T: VersionedKeyValueSchema>(
     latest_version_number: HistoryNumber,
     key: &T::Key,
-    history_index_table: &TableReader<'_, HistoryIndicesTable<T>>,
+    history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
+    change_history_table: &KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
 ) -> Result<Option<(HistoryNumber, Option<T::Value>)>> {
     let range_query_key = HistoryIndexKey(key.clone(), LATEST);
-    match history_index_table.get(&range_query_key)? {
-        Some(history_indices) => Ok(Some(
-            history_indices
-                .into_owned()
-                .get_latest_value_with_version(latest_version_number)?,
-        )),
-        None => Ok(None),
+    let Some(history_indices) = history_index_table.get(&range_query_key)? else {
+        return Ok(None);
+    };
+    let history_indices = history_indices.into_owned();
+    if let HistoryIndices::Latest {
+        start_version_number,
+        range_encoding,
+        ..
+    } = &history_indices
+    {
+        if start_version_number + range_encoding.max_offset() > latest_version_number {
+            return get_versioned_key_previous_with_version(
+                latest_version_number,
+                key,
+                history_index_table,
+                change_history_table,
+            );
+        }
     }
+    Ok(Some(
+        history_indices.get_latest_value_with_version(latest_version_number)?,
+    ))
 }
 
 /// Like [`get_versioned_key_previous`], but also returns the history number at which
@@ -687,7 +717,12 @@ fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTa
     };
 
     let found = if is_latest {
-        get_versioned_key_latest_with_version(history_number, key, history_index_table)?
+        get_versioned_key_latest_with_version(
+            history_number,
+            key,
+            history_index_table,
+            change_history_table,
+        )?
     } else {
         get_versioned_key_previous_with_version(
             history_number,
@@ -714,7 +749,8 @@ fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTa
 fn iter_history_range<'db, T>(
     query_version_number: HistoryNumber,
     history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
-    maybe_change_history_table: Option<&KeyValueStoreBulks<'db, HistoryChangeTable<T>>>,
+    change_history_table: &KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
+    is_latest: bool,
     lower_bound_incl: T::Key,
     upper_bound_excl: Option<T::Key>,
 ) -> Result<BTreeMap<T::Key, T::Value>>
@@ -738,15 +774,20 @@ where
             }
         }
 
-        let value = if let Some(change_history_table) = maybe_change_history_table {
-            get_versioned_key_previous(
+        let value = if is_latest {
+            get_versioned_key_latest(
                 query_version_number,
                 &key,
                 history_index_table,
                 change_history_table,
             )?
         } else {
-            get_versioned_key_latest(query_version_number, &key, history_index_table)?
+            get_versioned_key_previous(
+                query_version_number,
+                &key,
+                history_index_table,
+                change_history_table,
+            )?
         };
 
         if let Some(existing_value) = value {
@@ -777,7 +818,8 @@ where
 fn iter_history<'db, T: VersionedKeyValueSchema>(
     query_version_number: HistoryNumber,
     history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
-    maybe_change_history_table: Option<&KeyValueStoreBulks<'db, HistoryChangeTable<T>>>,
+    change_history_table: &KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
+    is_latest: bool,
 ) -> Result<BTreeMap<T::Key, T::Value>> {
     let (history_index_key, _) = match history_index_table.iter_from_start()?.next() {
         Some(item) => item.unwrap(),
@@ -789,15 +831,20 @@ fn iter_history<'db, T: VersionedKeyValueSchema>(
     let mut history_map = BTreeMap::new();
 
     loop {
-        let value = if let Some(change_history_table) = maybe_change_history_table {
-            get_versioned_key_previous(
+        let value = if is_latest {
+            get_versioned_key_latest(
                 query_version_number,
                 &key,
                 history_index_table,
                 change_history_table,
             )?
         } else {
-            get_versioned_key_latest(query_version_number, &key, history_index_table)?
+            get_versioned_key_previous(
+                query_version_number,
+                &key,
+                history_index_table,
+                change_history_table,
+            )?
         };
 
         if let Some(existing_value) = value {
@@ -931,28 +978,27 @@ pub fn confirm_maps_at_heights_to_history<
     Ok(())
 }
 
-/// Removes from the history of `T` every change above `height`: the change rows
-/// of the later history numbers, and the versions above `height` in the index
-/// chains of the keys they changed (a key first written above `height` loses its
-/// chain). `from` is a key encoding no greater than any key of the schema.
+/// Removes from the history of `T` every change at history number `first` and
+/// above: their change rows, and those versions in the index chains of the keys
+/// they changed (a key first written at `first` or above loses its chain).
+/// `from` is a key encoding no greater than any key of the schema.
 ///
 /// The keys to rewrite are found from the change rows, so `T` must never store
 /// a deletion (the change table keeps no row for one), as the LVMT schemas.
 /// Costs time linear in the changes removed and the index records rewritten.
-pub fn truncate_history_after<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyValueSchema>(
+pub fn truncate_history_from<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyValueSchema>(
     db: Arc<D>,
-    height: u64,
+    first: HistoryNumber,
     from: T::Key,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<()> {
-    let n = height_to_history_number(height);
     let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
     let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
 
-    let rows = change_history_table.keys_from_commit(n + 1, from)?;
+    let rows = change_history_table.keys_from_commit(first, from)?;
     let mut keys = BTreeMap::new();
     for (history_number, key) in rows {
-        debug_assert!(history_number > n);
+        debug_assert!(history_number >= first);
         change_history_table.commit(
             history_number,
             std::iter::once((key.clone(), None)),
@@ -962,10 +1008,10 @@ pub fn truncate_history_after<D: DatabaseTrait<HistoricalTableName>, T: Versione
     }
 
     for key in keys.into_keys() {
-        // The records ending above `n`: the first one keeps its versions up to
-        // `n` and becomes the latest record, the others go.
+        // The records ending at `first` or above: the first one keeps its
+        // versions below `first` and becomes the latest record, the others go.
         let mut records = vec![];
-        for item in history_index_table.iter(&HistoryIndexKey(key.clone(), n + 1))? {
+        for item in history_index_table.iter(&HistoryIndexKey(key.clone(), first))? {
             let (index_key, record) = item?;
             let HistoryIndexKey(record_key, end) = index_key.as_ref();
             if *record_key != key {
@@ -973,12 +1019,15 @@ pub fn truncate_history_after<D: DatabaseTrait<HistoricalTableName>, T: Versione
             }
             records.push((*end, record.into_owned()));
         }
-        let Some((end, first)) = records.first() else {
+        let Some((end, record)) = records.first() else {
             return Err(StorageError::CorruptedHistoryIndices(format!(
-                "a change above history number {n} without an index record"
+                "a change at history number {first} or above without an index record"
             )));
         };
-        let versions = first.collect_versions_le(n, *end)?;
+        let versions = match first.checked_sub(1) {
+            Some(n) => record.collect_versions_le(n, *end)?,
+            None => vec![],
+        };
 
         let mut writes: Vec<(HistoryNumber, HistoryIndices<T::Value>)> = vec![];
         let previous = match versions.as_slice() {
@@ -1032,16 +1081,16 @@ pub fn truncate_history_after<D: DatabaseTrait<HistoricalTableName>, T: Versione
     Ok(())
 }
 
-/// Removes the commit id rows of the historical commits above `height`;
-/// returns their ids.
-pub fn truncate_ids_after<D: DatabaseTrait<HistoricalTableName>>(
+/// Removes the commit id rows of the historical commits at history number
+/// `first` and above; returns their ids.
+pub fn truncate_ids_from<D: DatabaseTrait<HistoricalTableName>>(
     db: Arc<D>,
-    height: u64,
+    first: HistoryNumber,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<Vec<CommitID>> {
     let history_number_table = db.view::<HistoryNumberSchema>()?;
     let mut removed = vec![];
-    for item in history_number_table.iter(&(height_to_history_number(height) + 1))? {
+    for item in history_number_table.iter(&first)? {
         let (history_number, commit) = item?;
         let (history_number, commit) = (history_number.into_owned(), commit.into_owned());
         historical_write_schema.write::<HistoryNumberSchema>((Cow::Owned(history_number), None));

@@ -1,4 +1,4 @@
-//! Truncating the history of a schema ([`super::truncate_history_after`]): the
+//! Truncating the history of a schema ([`super::truncate_history_from`]): the
 //! tables afterwards are exactly those of a history built only up to the target
 //! height, and stay so when the history goes on.
 
@@ -12,7 +12,7 @@ use rand_chacha::{
 
 use super::{
     confirm_ids_to_history, confirm_maps_to_history, table_schema::VersionedKeyValueSchema,
-    truncate_history_after, truncate_ids_after, HistoryChangeTable, HistoryIndicesTable,
+    truncate_history_from, truncate_ids_from, HistoryChangeTable, HistoryIndicesTable,
 };
 use crate::{
     backends::{DatabaseTrait, HistoricalTableName, TableRead, VersionedKVName, WrappedInMemoryDb},
@@ -106,8 +106,8 @@ fn test_truncate_history_matches_a_shorter_history() {
         let full = Arc::new(Db::empty());
         write(&full, 0..TOP, 0);
         let ws = Db::write_schema();
-        truncate_history_after::<Db, Schema>(full.clone(), target, 0, &ws).unwrap();
-        let removed = truncate_ids_after::<Db>(full.clone(), target, &ws).unwrap();
+        truncate_history_from::<Db, Schema>(full.clone(), target + 1, 0, &ws).unwrap();
+        let removed = truncate_ids_from::<Db>(full.clone(), target + 1, &ws).unwrap();
         full.commit(ws).unwrap();
         assert_eq!(
             removed,
@@ -128,13 +128,27 @@ fn test_truncate_history_matches_a_shorter_history() {
 }
 
 #[test]
+fn test_truncate_the_whole_history() {
+    let db = Arc::new(Db::empty());
+    write(&db, 0..700, 0);
+    let ws = Db::write_schema();
+    truncate_history_from::<Db, Schema>(db.clone(), 0, 0, &ws).unwrap();
+    assert_eq!(
+        truncate_ids_from::<Db>(db.clone(), 0, &ws).unwrap().len(),
+        700
+    );
+    db.commit(ws).unwrap();
+    assert_eq!(tables(&db), tables(&Arc::new(Db::empty())));
+}
+
+#[test]
 fn test_truncate_history_to_the_tip_changes_nothing() {
     let db = Arc::new(Db::empty());
     write(&db, 0..700, 0);
     let before = tables(&db);
     let ws = Db::write_schema();
-    truncate_history_after::<Db, Schema>(db.clone(), 699, 0, &ws).unwrap();
-    assert!(truncate_ids_after::<Db>(db.clone(), 699, &ws)
+    truncate_history_from::<Db, Schema>(db.clone(), 700, 0, &ws).unwrap();
+    assert!(truncate_ids_from::<Db>(db.clone(), 700, &ws)
         .unwrap()
         .is_empty());
     db.commit(ws).unwrap();

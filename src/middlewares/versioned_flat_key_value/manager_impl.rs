@@ -55,6 +55,7 @@ pub enum HistoricalSnapshot<'db, T: VersionedKeyValueSchema> {
 pub struct LatestHistoricalSnapshot<'db, T: VersionedKeyValueSchema> {
     history_number: HistoryNumber,
     history_index_table: TableReader<'db, HistoryIndicesTable<T>>,
+    change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
 }
 
 /// Historical view for previous (i.e., not the latest) historical versions
@@ -74,7 +75,8 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     iter_history(
                         latest_history_snapshot.history_number,
                         &latest_history_snapshot.history_index_table,
-                        None,
+                        &latest_history_snapshot.change_history_table,
+                        true,
                     )?
                 } else {
                     BTreeMap::new()
@@ -99,12 +101,14 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                 HistoricalSnapshot::Latest(latest_history_snapshot) => iter_history(
                     latest_history_snapshot.history_number,
                     &latest_history_snapshot.history_index_table,
-                    None,
+                    &latest_history_snapshot.change_history_table,
+                    true,
                 )?,
                 HistoricalSnapshot::Previous(previous_history_snapshot) => iter_history(
                     previous_history_snapshot.history_number,
                     &previous_history_snapshot.history_index_table,
-                    Some(&previous_history_snapshot.change_history_table),
+                    &previous_history_snapshot.change_history_table,
+                    false,
                 )?,
             },
         };
@@ -129,7 +133,8 @@ where
                     iter_history_range(
                         latest_history_snapshot.history_number,
                         &latest_history_snapshot.history_index_table,
-                        None,
+                        &latest_history_snapshot.change_history_table,
+                        true,
                         lower_bound_incl.clone(),
                         upper_bound_excl.clone(),
                     )?
@@ -158,14 +163,16 @@ where
                 HistoricalSnapshot::Latest(latest_history_snapshot) => iter_history_range(
                     latest_history_snapshot.history_number,
                     &latest_history_snapshot.history_index_table,
-                    None,
+                    &latest_history_snapshot.change_history_table,
+                    true,
                     lower_bound_incl.clone(),
                     upper_bound_excl.clone(),
                 )?,
                 HistoricalSnapshot::Previous(previous_history_snapshot) => iter_history_range(
                     previous_history_snapshot.history_number,
                     &previous_history_snapshot.history_index_table,
-                    Some(&previous_history_snapshot.change_history_table),
+                    &previous_history_snapshot.change_history_table,
+                    false,
                     lower_bound_incl.clone(),
                     upper_bound_excl.clone(),
                 )?,
@@ -180,7 +187,12 @@ impl<T: VersionedKeyValueSchema> KeyValueStoreRead<T::Key, T::Value>
     for LatestHistoricalSnapshot<'_, T>
 {
     fn get(&self, key: &T::Key) -> Result<Option<T::Value>> {
-        get_versioned_key_latest(self.history_number, key, &self.history_index_table)
+        get_versioned_key_latest(
+            self.history_number,
+            key,
+            &self.history_index_table,
+            &self.change_history_table,
+        )
     }
 }
 
@@ -267,6 +279,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     Some(LatestHistoricalSnapshot {
                         history_number: self.get_history_number_by_commit_id(history_commit)?,
                         history_index_table: self.history_index_table.clone(),
+                        change_history_table: self.change_history_table.clone(),
                     })
                 } else {
                     None
@@ -292,6 +305,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     LatestHistoricalSnapshot {
                         history_number,
                         history_index_table: self.history_index_table.clone(),
+                        change_history_table: self.change_history_table.clone(),
                     },
                 )))
             } else {
@@ -512,6 +526,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     Some(LatestHistoricalSnapshot {
                         history_number: self.get_history_number_by_commit_id(history_commit)?,
                         history_index_table: self.history_index_table.clone(),
+                        change_history_table: self.change_history_table.clone(),
                     })
                 } else {
                     None
@@ -537,6 +552,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     LatestHistoricalSnapshot {
                         history_number,
                         history_index_table: self.history_index_table.clone(),
+                        change_history_table: self.change_history_table.clone(),
                     },
                 )))
             } else {

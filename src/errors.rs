@@ -90,6 +90,10 @@ pub enum SnapshotSyncError {
     /// Truncate to the common ancestor and ask again.
     #[error("the base of the snapshot is not an ancestor of the snapshot's commit")]
     BaseNotAncestor,
+    /// The store is not writing this import (another one began since, or it
+    /// was aborted, or the store was reopened).
+    #[error("the store is not writing this import")]
+    ImportNotInProgress,
 }
 
 impl From<DecodeError> for StorageError {

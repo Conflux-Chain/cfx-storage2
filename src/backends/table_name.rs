@@ -68,13 +68,15 @@ pub enum HistoricalTableName {
     AnchorCommit,
     /// MMR nodes whose creating commit has no MMR entry (LVMT `hroot`).
     MmrNode,
+    /// The import being written above the historical tip, if any (LVMT).
+    ImportInProgress,
 }
 
 type AmtHistoryKey = HistoryIndexKey<<AmtNodes as VersionedKeyValueSchema>::Key>;
 
 impl TableNameTrait for HistoricalTableName {
     fn num_tables() -> u32 {
-        12
+        13
     }
 
     fn num_budgeted_tables() -> u32 {
@@ -180,6 +182,7 @@ impl From<HistoricalTableName> for u32 {
             ReadableRange => 9,
             AnchorCommit => 10,
             MmrNode => 11,
+            ImportInProgress => 12,
         }
     }
 }
@@ -202,6 +205,7 @@ impl TryFrom<u32> for HistoricalTableName {
             9 => Ok(ReadableRange),
             10 => Ok(AnchorCommit),
             11 => Ok(MmrNode),
+            12 => Ok(ImportInProgress),
             _ => Err(()),
         }
     }
@@ -223,6 +227,7 @@ impl From<HistoricalTableName> for &'static str {
             ReadableRange => "readable_range",
             AnchorCommit => "anchor_commit",
             MmrNode => "mmr_node",
+            ImportInProgress => "import_in_progress",
         }
     }
 }
