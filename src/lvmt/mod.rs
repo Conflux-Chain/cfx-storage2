@@ -20,6 +20,7 @@ mod storage;
 pub mod table_schema;
 #[cfg(any(test, fuzzing))]
 pub mod tests;
+mod truncate;
 pub mod types;
 
 pub use checkpoint::ProofConfig;

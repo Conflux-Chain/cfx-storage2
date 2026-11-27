@@ -1,0 +1,155 @@
+//! Truncating the historical part of an LVMT store to a height: going back to
+//! the common ancestor when the local history is on another fork than an
+//! imported commit, or to the base of an import that did not finish.
+//!
+//! The historical part is one chain indexed by height, and every change row
+//! starts with its history number, so the changes above the target are found
+//! by one scan from there. The pending part is above the historical tip and is
+//! dropped with it.
+
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
+
+use crate::{
+    backends::{DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, WriteSchemaTrait},
+    errors::Result,
+    middlewares::{
+        height_to_history_number, readable_range_containing, truncate_history_after,
+        truncate_ids_after, CommitID, ReadableRangeSchema,
+    },
+    StorageError,
+};
+
+use super::{
+    checkpoint::RootLeafCheckpointTable,
+    example::LvmtStorage,
+    mmr::{creating_leaf, MmrNodeTable, MmrTable},
+    state_root::{AnchorCommitTable, StateRootTable},
+    storage::delete_discarded_commit_rows,
+    table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
+    types::AmtId,
+};
+
+impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> LvmtStorage<D, P> {
+    /// Truncates the historical part to `height`: the commit at `height`
+    /// becomes the historical tip, everything above it (historical and pending)
+    /// is removed, and the store is reopened on it.
+    ///
+    /// The state at `height` must be readable (not in the gap below an imported
+    /// commit). Costs time linear in the changes removed.
+    ///
+    /// Crash safety: the historical part is written in one batch, then the rows
+    /// of the removed commits in the pending db. A stop in between leaves rows
+    /// that nothing refers to; on the next open the pending part no longer
+    /// matches the historical tip and is rebuilt empty.
+    pub fn truncate_history(&mut self, height: u64) -> Result<()> {
+        let (target, tip_height, pending) = {
+            let reader = self.as_reader()?;
+            let (tip, tip_height) = reader
+                .historical_tip()?
+                .ok_or(StorageError::CommitIDNotFound)?;
+            if height > tip_height {
+                return Err(StorageError::CommitIDNotFound);
+            }
+            let target = reader
+                .key_value_reader()
+                .get_ancestor_at_height(&tip, height)?;
+            if !reader.query_commit_existence(&target)? {
+                return Err(StorageError::StateUnavailable(target));
+            }
+            (
+                target,
+                tip_height,
+                self.key_value_cache.pending_commit_ids(),
+            )
+        };
+
+        let db = self.historical_db.clone();
+        let write_schema = D::write_schema();
+        let mut removed = vec![];
+        if height < tip_height {
+            truncate_history_after::<D, FlatKeyValue>(
+                db.clone(),
+                height,
+                Box::from(&[][..]),
+                &write_schema,
+            )?;
+            truncate_history_after::<D, AmtNodes>(
+                db.clone(),
+                height,
+                AmtId::root(),
+                &write_schema,
+            )?;
+            truncate_history_after::<D, SlotAllocations>(
+                db.clone(),
+                height,
+                AmtId::root(),
+                &write_schema,
+            )?;
+            removed = truncate_ids_after::<D>(db.clone(), height, &write_schema)?;
+            for commit in &removed {
+                write_schema.write::<AnchorCommitTable>((Cow::Owned(*commit), None));
+            }
+            for item in db.view::<MmrNodeTable>()?.iter_from_start()? {
+                let (key, _) = item?;
+                if creating_leaf(key.0, key.1) > height {
+                    write_schema.write::<MmrNodeTable>((Cow::Owned(*key), None));
+                }
+            }
+            let checkpoints = db.view::<RootLeafCheckpointTable>()?;
+            for item in checkpoints.iter(&(height_to_history_number(height) + 1))? {
+                let (n, _) = item?;
+                write_schema.write::<RootLeafCheckpointTable>((Cow::Owned(*n), None));
+            }
+        }
+        // The readable range of the target becomes the open one at the top.
+        let ranges = db.view::<ReadableRangeSchema>()?;
+        if ranges.iter_from_start()?.next().is_some() {
+            let (start, _) = readable_range_containing(&*ranges, height)?
+                .ok_or(StorageError::StateUnavailable(target))?;
+            for item in ranges.iter(&height)? {
+                let (end, _) = item?;
+                write_schema.write::<ReadableRangeSchema>((Cow::Owned(*end), None));
+            }
+            write_schema
+                .write::<ReadableRangeSchema>((Cow::Owned(u64::MAX), Some(Cow::Owned(start))));
+        }
+        db.commit(write_schema)?;
+
+        self.discard_pending_part(
+            pending.into_iter().chain(removed),
+            &HashSet::new(),
+            &HashSet::new(),
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the per-commit rows in the pending db of `commits` (state root,
+    /// MMR entry, auth-change tree), but none of those of `keep` and only the
+    /// first two of those of `keep_auth_changes`, then reopens the store on the
+    /// historical tip with an empty pending part. Call once the historical part
+    /// is written.
+    pub(super) fn discard_pending_part(
+        &mut self,
+        commits: impl IntoIterator<Item = CommitID>,
+        keep: &HashSet<CommitID>,
+        keep_auth_changes: &HashSet<CommitID>,
+    ) -> Result<()> {
+        let pending_db: Arc<P> = self.pending_db.clone();
+        let write_schema = P::write_schema();
+        let mut discarded = vec![];
+        for commit in commits.into_iter().filter(|c| !keep.contains(c)) {
+            if keep_auth_changes.contains(&commit) {
+                write_schema.write::<StateRootTable>((Cow::Owned(commit), None));
+                write_schema.write::<MmrTable>((Cow::Owned(commit), None));
+            } else {
+                discarded.push(commit);
+            }
+        }
+        delete_discarded_commit_rows(&pending_db, discarded, &write_schema)?;
+        pending_db.commit(write_schema)?;
+        let proof_config = self.proof_config();
+        *self = LvmtStorage::from_bootstrap(self.historical_db.clone(), pending_db)?;
+        self.set_proof_config(proof_config);
+        Ok(())
+    }
+}

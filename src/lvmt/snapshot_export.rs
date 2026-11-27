@@ -94,6 +94,19 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
         commit: CommitID,
         max_chunk_bytes: usize,
     ) -> Result<SnapshotExport> {
+        self.prepare_snapshot_with_base(commit, None, max_chunk_bytes)
+    }
+
+    /// Like [`Self::prepare_snapshot`], for a receiver whose historical tip is
+    /// `base = (L, height)`: the manifest names it and carries the MMR nodes
+    /// proving `L`'s state root in `N`'s hroot, which the receiver checks
+    /// against its own. The sender does not check that `L` is on `N`'s chain.
+    pub fn prepare_snapshot_with_base(
+        &self,
+        commit: CommitID,
+        base: Option<(CommitID, u64)>,
+        max_chunk_bytes: usize,
+    ) -> Result<SnapshotExport> {
         self.check_snapshot_commit(commit)?;
         let budget = max_chunk_bytes as u64;
         let height = self.commit_height(commit)?;
@@ -162,6 +175,14 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
             anchor_index.insert(c, index as u32);
         }
 
+        if let Some((_, base_height)) = base {
+            let positions = MmrProof::sibling_positions(height, base_height)
+                .ok_or_else(|| StorageError::from(SnapshotSyncError::BaseNotAncestor))?;
+            for (level, index) in positions {
+                mmr_nodes.insert((level, index), self.mmr_node(commit, level, index)?);
+            }
+        }
+
         // Chunk ids: anchor chunks, then data chunks.
         let mut chunks = vec![];
         for (commit_index, parts) in anchor_parts.iter().enumerate() {
@@ -186,6 +207,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
             },
             state_root_parts,
             parent_mmr_peaks,
+            base,
             root_leaf_versions: self.get_root_leaf_versions(commit)?,
             anchor_commits,
             mmr_nodes: mmr_nodes.into_iter().collect(),

@@ -809,7 +809,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
     /// MMR node `(level, index)` on the chain of `commit`: created by the
     /// ancestor at [`creating_leaf`], or from [`MmrNodeTable`] if that ancestor
     /// or its entry is not stored.
-    fn mmr_node(&self, commit: CommitID, level: u32, index: u64) -> Result<H256> {
+    pub(super) fn mmr_node(&self, commit: CommitID, level: u32, index: u64) -> Result<H256> {
         match self.ancestor_mmr_entry(commit, creating_leaf(level, index))? {
             Some(entry) => Ok(entry.created[level as usize]),
             None => self.stored_mmr_node(level, index),
@@ -1085,6 +1085,15 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
     pub fn is_newer_than_pending_root(&self, height: u64) -> bool {
         let height_of_root = self.key_value_reader.get_height_of_root();
         height > height_of_root
+    }
+
+    /// The latest historical commit and its height, if any: the base an import
+    /// goes on top of (the pending part is dropped by an import).
+    pub fn historical_tip(&self) -> Result<Option<(CommitID, u64)>> {
+        match self.key_value_reader.get_latest_historical_commit() {
+            None => Ok(None),
+            Some(tip) => Ok(Some((tip, self.commit_height(tip)?))),
+        }
     }
 
     /// Whether the state at `commit` is in the store and readable: pending, or

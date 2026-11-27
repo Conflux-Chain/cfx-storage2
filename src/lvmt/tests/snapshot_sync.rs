@@ -611,18 +611,25 @@ fn colliding_key(tail: u8) -> Box<[u8]> {
 /// commits with overwrites and deletions, some confirmed; `N = main[4]` is
 /// pending.
 fn sender_for_import() -> (Db, Vec<CommitID>) {
-    let mut sender = new_db();
+    let (mut sender, _, _, main) = prefix_of_sender(6);
+    sender
+        .confirmed_pending_to_history_with_commit_id(main[2])
+        .unwrap();
+    (sender, main)
+}
+
+/// The commits of [`sender_for_import`] (with the same ids) up to `main[k - 1]`,
+/// all pending, on a new store; with the chain to go on, and the first commit.
+fn prefix_of_sender(k: usize) -> (Db, Chain, CommitID, Vec<CommitID>) {
+    let mut db = new_db();
     let mut chain = Chain::new();
     let load = (0..3000u64)
         .map(|i| (u64_to_boxed_u8(1_000_000 + i), Some(u64_to_boxed_u8(i))))
         .chain((1..=26u8).map(|t| (colliding_key(t), Some(u64_to_boxed_u8(t as u64)))))
         .collect();
-    let first = chain.commit_changes(&mut sender, None, load);
-    let main = chain.chain(&mut sender, Some(first), 6);
-    sender
-        .confirmed_pending_to_history_with_commit_id(main[2])
-        .unwrap();
-    (sender, main)
+    let first = chain.commit_changes(&mut db, None, load);
+    let main = chain.chain(&mut db, Some(first), k);
+    (db, chain, first, main)
 }
 
 const IMPORT_BUDGET: usize = 4096;
@@ -680,7 +687,10 @@ fn test_lvmt_snapshot_sync_import_matches_sender() {
     }
     assert_eq!(
         sync_err(receiver.begin_import(&manifest, &AMT)),
-        SnapshotSyncError::StoreNotEmpty
+        SnapshotSyncError::BaseIsNotTheTip {
+            base: None,
+            tip: Some((n, 5))
+        }
     );
 
     // The same commits on top of N give the same state roots on both sides.
@@ -970,7 +980,7 @@ fn assert_same_proofs(sender: &Db, receiver: &Db, commit: CommitID) {
             .unwrap()
             .get_with_proof(commit, &key, &AMT)
             .unwrap();
-        assert_eq!(got, expected, "{key:?}");
+        assert_eq!(got, expected, "{commit:?} {key:?}");
         assert_eq!(
             crate::lvmt::proof::verify_lvmt_proof(&AMT, &state_root, &key, &got.1),
             Ok(got.0.clone())
@@ -1128,4 +1138,218 @@ fn test_lvmt_snapshot_sync_export_from_an_imported_store() {
     assert_eq!(import(&mut fourth, &manifest, &chunks), q);
     assert_eq!(full_state(&fourth, q), full_state(&sender, q));
     assert_same_proofs(&sender, &fourth, q);
+}
+
+/// The snapshot of `n` from `sender` for a receiver whose historical tip is
+/// `base`.
+fn export_on(sender: &Db, n: CommitID, base: Option<(CommitID, u64)>) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let reader = sender.as_reader().unwrap();
+    let export = reader
+        .prepare_snapshot_with_base(n, base, IMPORT_BUDGET)
+        .unwrap();
+    let manifest_bytes = export.manifest_bytes(MAX_MANIFEST).unwrap();
+    assert_eq!(Manifest::from_bytes(&manifest_bytes).unwrap().base, base);
+    let chunks = Manifest::from_bytes(&manifest_bytes)
+        .unwrap()
+        .chunk_id_bytes()
+        .iter()
+        .map(|id| export.load_chunk(&reader, id, 2 * IMPORT_BUDGET).unwrap())
+        .collect();
+    (manifest_bytes, chunks)
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_import_onto_the_historical_tip() {
+    let (mut sender, main) = sender_for_import();
+    let n = main[4];
+
+    // The receiver has the sender's history up to L = main[1] (height 2), and a
+    // pending part above: main[2] on N's chain, and a commit on another fork.
+    let (mut receiver, _, first, _) = prefix_of_sender(3);
+    receiver
+        .confirmed_pending_to_history_with_commit_id(main[2])
+        .unwrap();
+    // (Ids of their own: the chain would give main[3]'s.)
+    let fork = CommitID::repeat_byte(0xee);
+    receiver
+        .as_manager()
+        .unwrap()
+        .commit(
+            Some(main[2]),
+            fork,
+            [(u64_to_boxed_u8(1_000_001), Some(u64_to_boxed_u8(99)))].into_iter(),
+            &AMT,
+        )
+        .unwrap();
+    let l = (main[1], 2);
+    assert_eq!(
+        receiver.as_reader().unwrap().historical_tip().unwrap(),
+        Some(l)
+    );
+
+    // The base must be the historical tip.
+    for base in [None, Some((main[0], 1)), Some((main[2], 3))] {
+        let (manifest, _) = export_on(&sender, n, base);
+        assert_eq!(
+            sync_err(receiver.begin_import(&manifest, &AMT)),
+            SnapshotSyncError::BaseIsNotTheTip { base, tip: Some(l) }
+        );
+    }
+
+    let (manifest, chunks) = export_on(&sender, n, Some(l));
+    assert_eq!(import(&mut receiver, &manifest, &chunks), n);
+    assert_eq!(
+        receiver.as_reader().unwrap().historical_tip().unwrap(),
+        Some((n, 5))
+    );
+    assert_eq!(full_state(&receiver, n), full_state(&sender, n));
+    assert_same_proofs(&sender, &receiver, n);
+
+    // Up to L: readable as before. Between L and N: not readable. The pending
+    // part is gone.
+    {
+        let r = receiver.as_reader().unwrap();
+        for c in [first, main[0], main[1]] {
+            assert_eq!(full_state(&receiver, c), full_state(&sender, c));
+            assert_eq!(r.readable_range_of(&c).unwrap(), Some((0, 2)));
+        }
+        for c in [main[2], main[3], fork] {
+            assert!(!r.query_commit_existence(&c).unwrap());
+            assert_eq!(r.get_state_root(c).unwrap(), None);
+        }
+        assert_eq!(r.get_auth_change_root(fork).unwrap(), None);
+        assert_eq!(r.readable_range_of(&n).unwrap(), Some((5, u64::MAX)));
+    }
+    assert_same_proofs(&sender, &receiver, main[1]);
+
+    // On top of N: the same state roots and proofs, also at L once historical.
+    let next = commit_on_both(&mut sender, &mut receiver, n);
+    for db in [&mut sender, &mut receiver] {
+        db.confirmed_pending_to_history_with_commit_id(next[2])
+            .unwrap();
+    }
+    for c in [main[1], n, next[1]] {
+        assert_same_proofs(&sender, &receiver, c);
+        assert_eq!(
+            receiver
+                .as_reader()
+                .unwrap()
+                .get_root_leaf_versions(c)
+                .unwrap(),
+            sender
+                .as_reader()
+                .unwrap()
+                .get_root_leaf_versions(c)
+                .unwrap()
+        );
+    }
+
+    // A store that imported onto its tip exports a commit whose anchors are
+    // below L, in the gap and above N.
+    let (manifest, chunks) = export_with(&receiver, next[1], IMPORT_BUDGET);
+    let mut third = new_db();
+    assert_eq!(import(&mut third, &manifest, &chunks), next[1]);
+    assert_eq!(full_state(&third, next[1]), full_state(&sender, next[1]));
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_truncate_then_import_from_a_fork() {
+    let (sender, main) = sender_for_import();
+    let n = main[4];
+
+    // The receiver shares first and main[0], then went on another fork, now
+    // historical up to its tip at height 3.
+    // Fork commits at heights 2..=5, with ids of their own (the chain would
+    // give main[1]'s and on).
+    let (mut receiver, _, first, _) = prefix_of_sender(1);
+    let mut fork = vec![];
+    for i in 0..4u64 {
+        let id = CommitID::repeat_byte(0xe0 + i as u8);
+        receiver
+            .as_manager()
+            .unwrap()
+            .commit(
+                Some(fork.last().copied().unwrap_or(main[0])),
+                id,
+                [
+                    (
+                        u64_to_boxed_u8(1_000_000 + i),
+                        Some(u64_to_boxed_u8(500 + i)),
+                    ),
+                    (u64_to_boxed_u8(8_000_000 + i), Some(u64_to_boxed_u8(i))),
+                    (colliding_key(1), Some(u64_to_boxed_u8(600 + i))),
+                ]
+                .into_iter(),
+                &AMT,
+            )
+            .unwrap();
+        fork.push(id);
+    }
+    receiver
+        .confirmed_pending_to_history_with_commit_id(fork[3])
+        .unwrap();
+    let tip = (fork[2], 4);
+    assert_eq!(
+        receiver.as_reader().unwrap().historical_tip().unwrap(),
+        Some(tip)
+    );
+
+    // The tip is not an ancestor of N.
+    let (manifest, _) = export_on(&sender, n, Some(tip));
+    assert_eq!(
+        sync_err(receiver.begin_import(&manifest, &AMT)),
+        SnapshotSyncError::BaseNotAncestor
+    );
+
+    // Truncation: not above the tip.
+    assert!(receiver.truncate_history(5).is_err());
+
+    // Back to the common ancestor main[0] (height 1): the store is the one that
+    // only ever had first and main[0].
+    receiver.truncate_history(1).unwrap();
+    let (mut reference, _, _, _) = prefix_of_sender(2);
+    reference
+        .confirmed_pending_to_history_with_commit_id(main[1])
+        .unwrap();
+    assert_eq!(
+        receiver.as_reader().unwrap().historical_tip().unwrap(),
+        Some((main[0], 1))
+    );
+    for c in [first, main[0]] {
+        assert_eq!(full_state(&receiver, c), full_state(&reference, c));
+    }
+    {
+        let r = receiver.as_reader().unwrap();
+        for c in &fork {
+            assert!(!r.query_commit_existence(c).unwrap());
+            assert_eq!(r.get_auth_change_root(*c).unwrap(), None);
+        }
+        assert!(r.query_commit_existence(&main[0]).unwrap());
+    }
+
+    // Then the import onto it.
+    let (manifest, chunks) = export_on(&sender, n, Some((main[0], 1)));
+    assert_eq!(import(&mut receiver, &manifest, &chunks), n);
+    assert_eq!(full_state(&receiver, n), full_state(&sender, n));
+    assert_same_proofs(&sender, &receiver, n);
+    assert_same_proofs(&sender, &receiver, main[0]);
+
+    // Truncating into the gap below N is refused; to the base it is not, and
+    // the store is again the one before the import.
+    assert!(matches!(
+        receiver.truncate_history(3),
+        Err(StorageError::StateUnavailable(_))
+    ));
+    receiver.truncate_history(1).unwrap();
+    for c in [first, main[0]] {
+        assert_eq!(full_state(&receiver, c), full_state(&reference, c));
+    }
+    assert!(!receiver
+        .as_reader()
+        .unwrap()
+        .query_commit_existence(&n)
+        .unwrap());
+    let (manifest, chunks) = export_on(&sender, n, Some((main[0], 1)));
+    assert_eq!(import(&mut receiver, &manifest, &chunks), n);
+    assert_eq!(full_state(&receiver, n), full_state(&sender, n));
 }

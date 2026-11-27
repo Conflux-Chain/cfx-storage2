@@ -12,8 +12,8 @@ pub mod versioned_flat_key_value;
 mod versioned_flat_key_value;
 
 pub use commit_id_schema::{
-    height_to_history_number, history_number_to_height, CommitID, CommitIDSchema, HistoryNumber,
-    HistoryNumberSchema, ReadableRangeSchema,
+    height_to_history_number, history_number_to_height, readable_range_containing, CommitID,
+    CommitIDSchema, HistoryNumber, HistoryNumberSchema, ReadableRangeSchema,
 };
 pub use key_value_store_bulks::{ChangeKey, KeyValueStoreBulks};
 pub use versioned_flat_key_value::{
@@ -21,10 +21,10 @@ pub use versioned_flat_key_value::{
     primitives_clear_pending_schema, primitives_gc_until_height,
     primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, table_schema,
-    BitmapValidationError, BootstrapError, DeferredSnapshot, HistoryIndexKey, PendingError,
-    PendingKeyValueConfig, PushError, RecoveryError, SnapshotReadError, SnapshotView,
-    TreeWithTracker, VersionedStore, VersionedStoreCache, VersionedStoreReader,
-    CHANGE_ROOTS_PER_SNAPSHOT,
+    truncate_history_after, truncate_ids_after, BitmapValidationError, BootstrapError,
+    DeferredSnapshot, HistoryIndexKey, PendingError, PendingKeyValueConfig, PushError,
+    RecoveryError, SnapshotReadError, SnapshotView, TreeWithTracker, VersionedStore,
+    VersionedStoreCache, VersionedStoreReader, CHANGE_ROOTS_PER_SNAPSHOT,
 };
 
 #[cfg(test)]

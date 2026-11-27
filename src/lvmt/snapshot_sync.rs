@@ -33,7 +33,7 @@ use super::{
 };
 
 /// Version tag at the start of every encoded manifest, chunk id and chunk.
-pub const SNAPSHOT_FORMAT_VERSION: u8 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u8 = 2;
 
 /// Number of values of `w0`, the first 16-bit word of a key digest.
 pub(super) const W0_COUNT: u32 = 1 << 16;
@@ -74,6 +74,10 @@ pub struct Manifest {
     /// MMR peaks of `N`'s parent: bag to `N`'s hroot, and continue the MMR after
     /// the import.
     pub parent_mmr_peaks: Vec<H256>,
+    /// The receiver's historical tip `(L, height)` the import goes on top of, or
+    /// `None` for an empty store. The MMR nodes include the proof that `L`'s
+    /// state root is in `N`'s hroot, checked against the receiver's own.
+    pub base: Option<(CommitID, u64)>,
     /// The versions of the 65536 depth-1 AMTs at `N`, the leaves of the root AMT.
     pub root_leaf_versions: Vec<u64>,
     /// The commits whose auth-change trees authenticate the items current at
@@ -192,6 +196,14 @@ impl Manifest {
         self.header.write(&mut w);
         write_parts(&mut w, &self.state_root_parts);
         w.seq(&self.parent_mmr_peaks, |w, h| w.h256(h));
+        match &self.base {
+            None => w.u8(0),
+            Some((id, height)) => {
+                w.u8(1);
+                w.h256(id);
+                w.u64(*height);
+            }
+        }
         w.seq(&self.root_leaf_versions, |w, v| w.u64(*v));
         w.seq(&self.anchor_commits, |w, (id, height, parts)| {
             w.h256(id);
@@ -213,6 +225,11 @@ impl Manifest {
             header: ManifestHeader::read(&mut r)?,
             state_root_parts: read_parts(&mut r)?,
             parent_mmr_peaks: r.seq(|r| r.h256())?,
+            base: match r.u8()? {
+                0 => None,
+                1 => Some((r.h256()?, r.u64()?)),
+                _ => return Err(malformed("base flag")),
+            },
             root_leaf_versions: r.seq(|r| r.u64())?,
             anchor_commits: r.seq(|r| Ok((r.h256()?, r.u64()?, read_parts(r)?)))?,
             mmr_nodes: r.seq(|r| Ok(((r.u32()?, r.u64()?), r.h256()?)))?,

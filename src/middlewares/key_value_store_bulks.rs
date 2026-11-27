@@ -50,6 +50,18 @@ where
         }
         Ok(rows)
     }
+
+    /// The `(commit, key)` of every row written under `commit` (starting from
+    /// `from`) or under any later commit in table order.
+    pub(crate) fn keys_from_commit(&self, commit: C, from: K) -> Result<Vec<(C, K)>> {
+        let mut rows = Vec::new();
+        for item in self.0.iter(&ChangeKey(commit, from))? {
+            let (key, _) = item?;
+            let ChangeKey(row_commit, key) = key.as_ref().clone();
+            rows.push((row_commit, key));
+        }
+        Ok(rows)
+    }
 }
 
 impl<T: TableSchema> Clone for KeyValueStoreBulks<'_, T> {

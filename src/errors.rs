@@ -77,8 +77,19 @@ pub enum SnapshotSyncError {
     Incomplete(usize),
     #[error("snapshot fails verification: {0}")]
     Invalid(&'static str),
-    #[error("a snapshot can only be imported into an empty store")]
-    StoreNotEmpty,
+    /// The import goes on top of the store's historical tip, named as the base
+    /// of the manifest (`None`: an empty store); they differ. Truncate the store
+    /// or ask for a snapshot with the right base.
+    #[error("the base of the snapshot is {base:?}, the historical tip of the store is {tip:?}")]
+    BaseIsNotTheTip {
+        base: Option<(crate::middlewares::CommitID, u64)>,
+        tip: Option<(crate::middlewares::CommitID, u64)>,
+    },
+    /// The base's state root is not proven in the `hroot` of `N`: the local
+    /// history is on another fork than `N` (or the manifest is forged).
+    /// Truncate to the common ancestor and ask again.
+    #[error("the base of the snapshot is not an ancestor of the snapshot's commit")]
+    BaseNotAncestor,
 }
 
 impl From<DecodeError> for StorageError {
