@@ -161,8 +161,10 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         delete_discarded_commit_rows(&pending_db, discarded, &write_schema)?;
         pending_db.commit(write_schema)?;
         let proof_config = self.proof_config();
+        let export_pins = self.export_pins.clone();
         *self = LvmtStorage::from_bootstrap(self.historical_db.clone(), pending_db)?;
         self.set_proof_config(proof_config);
+        self.export_pins = export_pins;
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ pub mod example;
 #[cfg(not(fuzzing))]
 mod example;
 
+mod gc;
 mod mmr;
 mod proof;
 mod snapshot;
@@ -25,6 +26,7 @@ pub mod types;
 
 pub use checkpoint::ProofConfig;
 pub use example::{LvmtStorage, PendingCleanup, PendingSnapshot};
+pub use gc::ExportPin;
 pub use mmr::{MmrProof, EMPTY_HROOT};
 pub use proof::{
     verify_lvmt_proof, Anchor, AnchoredAmt, AnchoredKey, AuthChangeProof, LayerProof, LvmtProof,

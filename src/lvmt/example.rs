@@ -55,6 +55,9 @@ pub struct LvmtStorage<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<P
     snapshot_written_height: Arc<Mutex<u64>>,
 
     proof_config: ProofConfig,
+
+    /// The heights kept readable for exports, see [`Self::pin_export`].
+    pub(super) export_pins: super::gc::ExportPins,
 }
 
 impl LvmtStorage<WrappedRocksDb<HistoricalTableName>, WrappedRocksDb<PendingTableName>> {
@@ -247,6 +250,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             last_gc_height: Arc::new(AtomicU64::new(0)),
             snapshot_written_height: Arc::new(Mutex::new(0)),
             proof_config: ProofConfig::default(),
+            export_pins: Default::default(),
         })
     }
 
@@ -356,6 +360,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             last_gc_height: Arc::new(AtomicU64::new(0)),
             snapshot_written_height: Arc::new(Mutex::new(0)),
             proof_config: ProofConfig::default(),
+            export_pins: Default::default(),
         })
     }
 

@@ -1081,6 +1081,123 @@ pub fn truncate_history_from<D: DatabaseTrait<HistoricalTableName>, T: Versioned
     Ok(())
 }
 
+/// Garbage-collects the history of `T` below history number `floor`: every key
+/// changed at a history number in `[first, floor)` keeps, of its versions below
+/// `floor`, only the last one if it has none at `floor` (the one the state at
+/// `floor` and above reads); the other versions below `floor` leave its index
+/// chain, with their change rows. `first` is where the last collection
+/// stopped: keys not changed since keep their versions below it, the last
+/// ones already. `from` is a key encoding no greater than any key of the
+/// schema.
+///
+/// Returns the history numbers in `[first, floor)` of the versions kept, of
+/// the keys `counts` accepts. Requires that `T` never stores a deletion, as
+/// [`truncate_history_from`].
+pub fn gc_history_below<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyValueSchema>(
+    db: Arc<D>,
+    first: HistoryNumber,
+    floor: HistoryNumber,
+    from: T::Key,
+    counts: impl Fn(&T::Key) -> bool,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<std::collections::BTreeSet<HistoryNumber>> {
+    let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
+    let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
+    let mut keys = BTreeMap::new();
+    for (history_number, key) in change_history_table.keys_from_commit(first, from)? {
+        if history_number >= floor {
+            break;
+        }
+        keys.insert(key, ());
+    }
+
+    let mut kept = std::collections::BTreeSet::new();
+    for key in keys.into_keys() {
+        // The records up to the first one reaching `floor`, with their versions.
+        let mut records = vec![];
+        for item in history_index_table.iter(&HistoryIndexKey(key.clone(), 0))? {
+            let (index_key, record) = item?;
+            let HistoryIndexKey(record_key, end) = index_key.as_ref();
+            if *record_key != key {
+                break;
+            }
+            let record = record.into_owned();
+            let versions = record.collect_versions_le(*end, *end)?;
+            let reaches = *end >= floor;
+            records.push((*end, record, versions));
+            if reaches {
+                break;
+            }
+        }
+        let last_le_floor = records
+            .iter()
+            .flat_map(|(_, _, versions)| versions.iter())
+            .filter(|v| **v <= floor)
+            .max()
+            .copied()
+            .ok_or_else(|| {
+                StorageError::CorruptedHistoryIndices(format!(
+                    "a change below history number {floor} without an index record"
+                ))
+            })?;
+        let keep_from = last_le_floor.min(floor);
+        if last_le_floor < floor && last_le_floor >= first && counts(&key) {
+            kept.insert(last_le_floor);
+        }
+
+        let mut removed = std::collections::BTreeSet::new();
+        for (end, record, versions) in records {
+            let (old, new): (Vec<u64>, Vec<u64>) =
+                versions.into_iter().partition(|v| *v < keep_from);
+            if old.is_empty() {
+                continue;
+            }
+            removed.extend(old);
+            let index_key = |end| Cow::Owned(HistoryIndexKey(key.clone(), end));
+            // A record whose kept versions are its end alone: the next record
+            // starts with it.
+            let is_latest = matches!(record, HistoryIndices::Latest { .. });
+            if new.is_empty() || (!is_latest && new == [end]) {
+                historical_write_schema.write::<HistoryIndicesTable<T>>((index_key(end), None));
+                continue;
+            }
+            let latest_value = match &record {
+                HistoryIndices::Latest { latest_value, .. } => latest_value.clone(),
+                HistoryIndices::Previous(_) => None,
+            };
+            let mut rebuilt = HistoryIndices::new(new[0], latest_value.clone());
+            let mut writes = vec![];
+            for version in &new[1..] {
+                if let Some(previous) = rebuilt.push(*version, latest_value.clone())? {
+                    writes.push((
+                        previous.end_version_number,
+                        HistoryIndices::Previous(previous.range_encoding),
+                    ));
+                }
+            }
+            let last = match rebuilt {
+                HistoryIndices::Latest { range_encoding, .. } if !is_latest => {
+                    HistoryIndices::Previous(range_encoding)
+                }
+                latest => latest,
+            };
+            writes.push((end, last));
+            for (e, r) in writes {
+                historical_write_schema
+                    .write::<HistoryIndicesTable<T>>((index_key(e), Some(Cow::Owned(r))));
+            }
+        }
+        for version in removed {
+            change_history_table.commit(
+                version,
+                std::iter::once((key.clone(), None)),
+                historical_write_schema,
+            )?;
+        }
+    }
+    Ok(kept)
+}
+
 /// Removes the commit id rows of the historical commits at history number
 /// `first` and above; returns their ids.
 pub fn truncate_ids_from<D: DatabaseTrait<HistoricalTableName>>(

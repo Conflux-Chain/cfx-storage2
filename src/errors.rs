@@ -54,6 +54,8 @@ pub enum StorageError {
     StateUnavailable(crate::middlewares::CommitID),
     #[error("proof unavailable: {0}")]
     ProofUnavailable(String),
+    #[error("historical GC refused: {0}")]
+    HistoryGc(&'static str),
     #[error("snapshot sync: {0}")]
     SnapshotSync(#[from] SnapshotSyncError),
 }
@@ -171,6 +173,7 @@ impl PartialEq for StorageError {
             (MmrEntryNotFound(e1), MmrEntryNotFound(e2)) => e1 == e2,
             (StateUnavailable(e1), StateUnavailable(e2)) => e1 == e2,
             (ProofUnavailable(e1), ProofUnavailable(e2)) => e1 == e2,
+            (HistoryGc(e1), HistoryGc(e2)) => e1 == e2,
             (SnapshotSync(e1), SnapshotSync(e2)) => e1 == e2,
 
             (VersionNotFound, _) => false,
@@ -190,6 +193,7 @@ impl PartialEq for StorageError {
             (MmrEntryNotFound(_), _) => false,
             (StateUnavailable(_), _) => false,
             (ProofUnavailable(_), _) => false,
+            (HistoryGc(_), _) => false,
             (SnapshotSync(_), _) => false,
         }
     }

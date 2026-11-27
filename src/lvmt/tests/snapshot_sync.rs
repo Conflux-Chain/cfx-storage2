@@ -1748,3 +1748,179 @@ fn test_lvmt_snapshot_sync_import_survives_a_stop() {
     );
     assert_eq!(full_state(&receiver, main[1]), at_l);
 }
+
+/// Two stores with the commits of [`prefix_of_sender`] up to `main[k - 1]`,
+/// historical up to `main[k - 6]`.
+fn twins(k: usize) -> (Db, Db, CommitID, Vec<CommitID>) {
+    let (mut a, _, first, main) = prefix_of_sender(k);
+    let (mut b, _, _, _) = prefix_of_sender(k);
+    for db in [&mut a, &mut b] {
+        db.confirmed_pending_to_history_with_commit_id(main[k - 5])
+            .unwrap();
+    }
+    (a, b, first, main)
+}
+
+/// The number of key-value change rows below height `floor`.
+fn rows_below(db: &Db, floor: u64) -> usize {
+    let r = db.as_reader().unwrap();
+    (0..floor)
+        .map(|h| {
+            r.key_value_reader()
+                .get_historical_changes_by_number(h, Box::from(&[][..]))
+                .unwrap()
+                .len()
+        })
+        .sum()
+}
+
+#[test]
+fn test_lvmt_history_gc_keeps_the_state_from_the_floor() {
+    let (mut db, mut twin, first, main) = twins(40);
+    // main[i] is at height i + 1; the historical tip is main[34], at 35.
+    assert_eq!(
+        db.as_reader().unwrap().historical_tip().unwrap(),
+        Some((main[34], 35))
+    );
+    assert_eq!(db.history_floor().unwrap(), 0);
+
+    assert_eq!(db.gc_history(20).unwrap(), 20);
+    assert_eq!(db.history_floor().unwrap(), 20);
+    {
+        let r = db.as_reader().unwrap();
+        for c in [first, main[0], main[10], main[17]] {
+            assert!(!r.query_commit_existence(&c).unwrap());
+            assert_eq!(r.get_state_root(c).unwrap(), None);
+        }
+        assert_eq!(
+            r.readable_range_of(&main[19]).unwrap(),
+            Some((20, u64::MAX))
+        );
+    }
+    for c in &main[19..35] {
+        assert_eq!(full_state(&db, *c), full_state(&twin, *c));
+    }
+    for c in [main[19], main[26], main[34], main[38]] {
+        assert_same_proofs(&twin, &db, c);
+        assert_eq!(
+            db.as_reader().unwrap().get_root_leaf_versions(c).unwrap(),
+            twin.as_reader().unwrap().get_root_leaf_versions(c).unwrap()
+        );
+    }
+
+    // Below the floor, exactly the last version at or below it of every key.
+    let (keys, _, _, _) = full_state(&twin, main[19]);
+    let r = twin.as_reader().unwrap();
+    let expected = keys
+        .iter()
+        .filter(|(k, _)| {
+            let (c, _) = r.get_key_last_modified(main[19], k).unwrap().unwrap();
+            r.commit_height(c).unwrap() < 20
+        })
+        .count();
+    drop(r);
+    assert_eq!(rows_below(&db, 20), expected);
+    assert!(rows_below(&twin, 20) > expected);
+
+    // Collecting in steps leaves the same.
+    let (mut stepped, _, _, _) = twins(40);
+    assert_eq!(stepped.gc_history(7).unwrap(), 7);
+    assert_eq!(stepped.gc_history(5).unwrap(), 7);
+    assert_eq!(stepped.gc_history(20).unwrap(), 20);
+    assert_eq!(rows_below(&stepped, 20), expected);
+    for c in [main[19], main[30]] {
+        assert_eq!(full_state(&stepped, c), full_state(&twin, c));
+        assert_same_proofs(&twin, &stepped, c);
+    }
+
+    // The chain goes on the same.
+    let next = commit_on_both(&mut twin, &mut db, main[39]);
+    for s in [&mut twin, &mut db] {
+        s.confirmed_pending_to_history_with_commit_id(next[2])
+            .unwrap();
+    }
+    assert_eq!(db.gc_history(37).unwrap(), 37);
+    for c in [main[36], main[39], next[1]] {
+        assert_eq!(full_state(&db, c), full_state(&twin, c));
+        assert_same_proofs(&twin, &db, c);
+    }
+    // Not above the historical tip.
+    let tip = db.as_reader().unwrap().historical_tip().unwrap().unwrap().1;
+    assert_eq!(db.gc_history(u64::MAX).unwrap(), tip);
+}
+
+#[test]
+fn test_lvmt_history_gc_pins_and_imports() {
+    let (mut db, _, _, main) = twins(30);
+    let pin = db.pin_export(12);
+    assert_eq!(db.gc_history(20).unwrap(), 12);
+    drop(pin);
+    assert_eq!(db.gc_history(20).unwrap(), 20);
+
+    // Refused while an import is written.
+    let (sender, smain) = sender_for_import();
+    let (manifest, _) = export_on(&sender, smain[4], Some((smain[1], 2)));
+    let mut receiver = receiver_at_base(&smain);
+    let session = receiver.begin_import(&manifest, &AMT).unwrap();
+    assert_eq!(
+        receiver.gc_history(2),
+        Err(StorageError::HistoryGc("an import is being written"))
+    );
+    session.abort(&mut receiver).unwrap();
+}
+
+#[test]
+fn test_lvmt_history_gc_then_export() {
+    let (mut db, twin, _, main) = twins(40);
+    db.gc_history(20).unwrap();
+
+    // A full snapshot of a commit above the floor.
+    let (manifest, chunks) = export_with(&db, main[25], IMPORT_BUDGET);
+    let mut receiver = new_db();
+    assert_eq!(import(&mut receiver, &manifest, &chunks), main[25]);
+    assert_eq!(full_state(&receiver, main[25]), full_state(&twin, main[25]));
+    assert_same_proofs(&twin, &receiver, main[25]);
+
+    // An incremental one for a receiver whose tip is below the floor (height 10).
+    let (mut receiver, _, _, _) = prefix_of_sender(12);
+    receiver
+        .confirmed_pending_to_history_with_commit_id(main[10])
+        .unwrap();
+    let l = (main[9], 10);
+    assert_eq!(
+        receiver.as_reader().unwrap().historical_tip().unwrap(),
+        Some(l)
+    );
+    let (manifest, chunks) = export_on(&db, main[29], Some(l));
+    assert_eq!(import(&mut receiver, &manifest, &chunks), main[29]);
+    assert_eq!(full_state(&receiver, main[29]), full_state(&twin, main[29]));
+    assert_same_proofs(&twin, &receiver, main[29]);
+}
+
+#[test]
+fn test_lvmt_history_gc_across_an_imported_gap() {
+    let (mut sender, main) = sender_for_import();
+    let n = main[4];
+    let (manifest, chunks) = export_on(&sender, n, Some((main[1], 2)));
+    let mut receiver = receiver_at_base(&main);
+    import(&mut receiver, &manifest, &chunks);
+    let next = commit_on_both(&mut sender, &mut receiver, n);
+    for s in [&mut sender, &mut receiver] {
+        s.confirmed_pending_to_history_with_commit_id(next[2])
+            .unwrap();
+    }
+    // The floor in the gap, then above N.
+    assert_eq!(receiver.gc_history(4).unwrap(), 4);
+    assert_eq!(receiver.history_floor().unwrap(), 5);
+    assert_same_proofs(&sender, &receiver, n);
+    assert_eq!(receiver.gc_history(6).unwrap(), 6);
+    for c in [next[0], next[1]] {
+        assert_eq!(full_state(&receiver, c), full_state(&sender, c));
+        assert_same_proofs(&sender, &receiver, c);
+    }
+    assert!(!receiver
+        .as_reader()
+        .unwrap()
+        .query_commit_existence(&n)
+        .unwrap());
+}
