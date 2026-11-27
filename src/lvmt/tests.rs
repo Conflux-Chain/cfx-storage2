@@ -39,6 +39,10 @@ mod bench_proof_reads;
 #[cfg(test)]
 mod bench_recovery;
 #[cfg(test)]
+mod bench_snapshot_export;
+#[cfg(test)]
+mod bench_snapshot_import;
+#[cfg(test)]
 mod bench_snapshot_phases;
 #[cfg(test)]
 mod bench_snapshot_anchors;
