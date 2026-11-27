@@ -21,14 +21,14 @@
 //! While building it, the item hashes of every anchor commit are held in memory
 //! (32 bytes per item); the plan itself keeps one `AuthChangeKey` per used node.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ethereum_types::H256;
 
 use crate::{
     backends::{serde::Encode, DatabaseTrait, PendingTableName},
     errors::{Result, SnapshotSyncError},
-    middlewares::CommitID,
+    middlewares::{height_to_history_number, CommitID},
     StorageError,
 };
 
@@ -80,6 +80,16 @@ pub struct SnapshotExport {
     /// without the path to the first one.
     anchor_parts: Vec<Vec<Vec<AuthChangeKey>>>,
     data_chunks: HashSet<(u16, u32)>,
+    /// With a base: the keys and non-root AMTs last written above it, by `w0`.
+    /// Without, every item is sent and read again per chunk.
+    changed: Option<BTreeMap<u16, ChangedItems>>,
+}
+
+/// The items of one `w0` last written above the base, in key order.
+#[derive(Default)]
+struct ChangedItems {
+    keys: BTreeSet<Box<[u8]>>,
+    amts: BTreeSet<AmtId>,
 }
 
 impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
@@ -117,40 +127,40 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
             self.parent_mmr_peaks(commit, height)?
         };
 
-        // The pass over all items.
+        // The pass over the items: all of them, or with a base, those last
+        // written above it.
+        let changed = match base {
+            Some((_, base_height)) => Some(self.changed_items(commit, height, base_height)?),
+            None => None,
+        };
         let mut w0_bytes = vec![0u64; W0_COUNT as usize];
         let mut items_by_commit: HashMap<CommitID, Vec<H256>> = HashMap::new();
-        let slot_view = self
-            .slot_alloc_reader()
-            .get_versioned_store(&commit, false)?;
-        let amt_view = self.amt_node_reader().get_versioned_store(&commit, false)?;
-        for block in (0..W0_COUNT).step_by(PLAN_W0_BLOCK as usize) {
-            let (lower, upper) = w0_bounds(block, block + PLAN_W0_BLOCK);
-            for (node_id, info) in slot_view.iter_range(lower, upper.clone())? {
-                for key in info.keys() {
+        if let Some(changed) = &changed {
+            for (w0, items) in changed {
+                for key in &items.keys {
                     let (c, value) = self
                         .get_key_last_modified(commit, key)?
-                        .ok_or_else(|| inconsistent("an allocated key has no value"))?;
-                    w0_bytes[node_id[0] as usize] += kv_item_len(key, &value);
+                        .ok_or_else(|| inconsistent("a changed key has no value"))?;
+                    w0_bytes[*w0 as usize] += kv_item_len(key, &value);
                     items_by_commit
                         .entry(c)
                         .or_default()
                         .push(key_value_hash(key, &value));
                 }
+                for amt_id in &items.amts {
+                    let (c, point) = self
+                        .get_amt_last_modified(commit, amt_id)?
+                        .ok_or_else(|| inconsistent("a changed AMT has no commitment"))?;
+                    w0_bytes[*w0 as usize] += amt_item_len(amt_id);
+                    items_by_commit
+                        .entry(c)
+                        .or_default()
+                        .push(amt_change_hash(amt_id, &point));
+                }
             }
-            for (amt_id, _) in amt_view.iter_range(lower, upper)? {
-                let (c, point) = self
-                    .get_amt_last_modified(commit, &amt_id)?
-                    .ok_or_else(|| inconsistent("an AMT has no commitment"))?;
-                w0_bytes[amt_id[0] as usize] += amt_item_len(&amt_id);
-                items_by_commit
-                    .entry(c)
-                    .or_default()
-                    .push(amt_change_hash(&amt_id, &point));
-            }
+        } else {
+            self.plan_all_items(commit, &mut w0_bytes, &mut items_by_commit)?;
         }
-        drop(slot_view);
-        drop(amt_view);
 
         // Anchor commits, by height.
         let mut anchors = items_by_commit
@@ -219,7 +229,116 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
             anchor_index,
             anchor_parts,
             data_chunks,
+            changed,
         })
+    }
+
+    /// The pass over every item of `commit`: its bytes per `w0`, and its hash
+    /// under its anchor commit.
+    fn plan_all_items(
+        &self,
+        commit: CommitID,
+        w0_bytes: &mut [u64],
+        items_by_commit: &mut HashMap<CommitID, Vec<H256>>,
+    ) -> Result<()> {
+        let slot_view = self
+            .slot_alloc_reader()
+            .get_versioned_store(&commit, false)?;
+        let amt_view = self.amt_node_reader().get_versioned_store(&commit, false)?;
+        for block in (0..W0_COUNT).step_by(PLAN_W0_BLOCK as usize) {
+            let (lower, upper) = w0_bounds(block, block + PLAN_W0_BLOCK);
+            for (node_id, info) in slot_view.iter_range(lower, upper.clone())? {
+                for key in info.keys() {
+                    let (c, value) = self
+                        .get_key_last_modified(commit, key)?
+                        .ok_or_else(|| inconsistent("an allocated key has no value"))?;
+                    w0_bytes[node_id[0] as usize] += kv_item_len(key, &value);
+                    items_by_commit
+                        .entry(c)
+                        .or_default()
+                        .push(key_value_hash(key, &value));
+                }
+            }
+            for (amt_id, _) in amt_view.iter_range(lower, upper)? {
+                let (c, point) = self
+                    .get_amt_last_modified(commit, &amt_id)?
+                    .ok_or_else(|| inconsistent("an AMT has no commitment"))?;
+                w0_bytes[amt_id[0] as usize] += amt_item_len(&amt_id);
+                items_by_commit
+                    .entry(c)
+                    .or_default()
+                    .push(amt_change_hash(&amt_id, &point));
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys and non-root AMTs of `commit` (at `height`) last written above
+    /// `base_height`, by `w0`. They are among the items of the change rows
+    /// above it: of the historical commits up to `commit` (one scan per
+    /// height, so the cost grows with the gap), and of the pending path to
+    /// `commit` if it is pending.
+    fn changed_items(
+        &self,
+        commit: CommitID,
+        height: u64,
+        base_height: u64,
+    ) -> Result<BTreeMap<u16, ChangedItems>> {
+        let mut keys: BTreeSet<Box<[u8]>> = BTreeSet::new();
+        let mut amts: BTreeSet<AmtId> = BTreeSet::new();
+        let pending_keys = self
+            .key_value_reader()
+            .get_pending_path_changes(&commit, |_| true)?;
+        let pending_amts = self
+            .amt_node_reader()
+            .get_pending_path_changes(&commit, |id| !id.is_empty())?;
+        let historical_top = match &pending_keys {
+            Some(_) => self.historical_tip()?.map(|(_, h)| h),
+            None => Some(height),
+        };
+        if let Some(top) = historical_top {
+            for h in base_height + 1..=top {
+                let n = height_to_history_number(h);
+                keys.extend(
+                    self.key_value_reader()
+                        .get_historical_changes_by_number(n, Box::from(&[][..]))?
+                        .into_iter()
+                        .map(|(key, _)| key),
+                );
+                amts.extend(
+                    self.amt_node_reader()
+                        .get_historical_changes_by_number(n, AmtId::root())?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| !id.is_empty()),
+                );
+            }
+        }
+        keys.extend(pending_keys.into_iter().flatten().map(|(key, _)| key));
+        amts.extend(pending_amts.into_iter().flatten().map(|(id, _)| id));
+
+        // A change on the pending path may be at or below the base.
+        let above = |c: CommitID| -> Result<bool> { Ok(self.commit_height(c)? > base_height) };
+        let mut out: BTreeMap<u16, ChangedItems> = BTreeMap::new();
+        for key in keys {
+            let (c, _) = self
+                .get_key_last_modified(commit, &key)?
+                .ok_or_else(|| inconsistent("a changed key has no value"))?;
+            if above(c)? {
+                let digest = super::types::key_digest(&key);
+                let w0 = u16::from_be_bytes([digest[0], digest[1]]);
+                out.entry(w0).or_default().keys.insert(key);
+            }
+        }
+        for amt_id in amts {
+            let (c, _) = self
+                .get_amt_last_modified(commit, &amt_id)?
+                .ok_or_else(|| inconsistent("a changed AMT has no commitment"))?;
+            if above(c)? {
+                out.entry(amt_id[0]).or_default().amts.insert(amt_id);
+            }
+        }
+        Ok(out)
     }
 
     /// The nodes of the auth-change tree of `c` on the paths of `items`, in
@@ -422,6 +541,31 @@ impl SnapshotExport {
                 .copied()
                 .ok_or_else(|| inconsistent("an item anchored outside the plan"))
         };
+        if let Some(changed) = &self.changed {
+            let mut flat_kv_pairs = vec![];
+            let mut amt_versions = vec![];
+            let range = (w0_start as u32..w0_end).map(|w0| w0 as u16);
+            for items in range.filter_map(|w0| changed.get(&w0)) {
+                for key in &items.keys {
+                    let (c, value) = reader
+                        .get_key_last_modified(commit, key)?
+                        .ok_or_else(|| inconsistent("a changed key has no value"))?;
+                    flat_kv_pairs.push((key.clone(), value, anchor_of(c)?));
+                }
+                for amt_id in &items.amts {
+                    let (c, point) = reader
+                        .get_amt_last_modified(commit, amt_id)?
+                        .ok_or_else(|| inconsistent("a changed AMT has no commitment"))?;
+                    amt_versions.push((*amt_id, point.version, anchor_of(c)?));
+                }
+            }
+            return Ok(SnapshotChunk::Data {
+                w0_start,
+                w0_end,
+                flat_kv_pairs,
+                amt_versions,
+            });
+        }
         let (lower, upper) = w0_bounds(w0_start as u32, w0_end);
         let mut flat_kv_pairs = vec![];
         let slot_view = reader

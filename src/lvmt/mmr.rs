@@ -254,6 +254,24 @@ impl MmrProof {
         self.peaks[position] == node && bag_peaks(self.leaf_count, &self.peaks) == *hroot
     }
 
+    /// The nodes on the path from the leaf up to its peak (levels `1..=` the
+    /// peak's), as computed from `state_root` and the siblings: what a store
+    /// holding the leaf's commit, but not the commits after it, needs besides
+    /// the siblings to prove its other ancestors in this MMR.
+    pub(super) fn path_nodes(&self, state_root: &StateRoot) -> Vec<((u32, u64), H256)> {
+        let mut node = mmr_leaf_hash(state_root);
+        let mut out = vec![];
+        for (l, sibling) in self.siblings.iter().enumerate() {
+            node = if (self.leaf_index >> l) & 1 == 0 {
+                mmr_node_hash(&node, sibling)
+            } else {
+                mmr_node_hash(sibling, &node)
+            };
+            out.push(((l as u32 + 1, self.leaf_index >> (l + 1)), node));
+        }
+        out
+    }
+
     /// The nodes `(level, index)` the proof's siblings are, lowest first.
     pub(super) fn sibling_positions(leaf_count: u64, leaf_index: u64) -> Option<Vec<(u32, u64)>> {
         let (_, level, _) = locate_peak(leaf_count, leaf_index)?;

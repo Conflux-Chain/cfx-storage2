@@ -13,16 +13,23 @@
 //! - **anchor chunk**: every node's parent is in the chunk with this node's hash
 //!   at its position, and the root hashes to the anchor commit's auth-change
 //!   root. Parts of one commit are merged.
+//! - **base** (the receiver's historical tip `L`, if not empty): it is the
+//!   store's tip, its state root (read locally) is proven in the `hroot` by the
+//!   MMR nodes, and every anchor commit is above it. Only the items last
+//!   written above `L` are sent; the others are in the store, as at `N`.
 //! - **data chunk** (once the anchor commits it uses are complete): every
-//!   non-root AMT in the range is given with its version; its commitment is
-//!   recomputed from the versions of its keys (key slots) and of its child AMTs
-//!   (slot 5), and `(AMT, commitment)` must be in its anchor commit's tree, as
-//!   must every `(key, value)`. A depth-1 AMT's version must equal its root leaf
-//!   version, every AMT with a non-zero root leaf version must be there, every
-//!   deeper AMT's parent must be there, and every key's AMT. So a missing,
-//!   extra or stale key or AMT changes a recomputed commitment and is refused.
+//!   non-root AMT of the range last written above `L` is given with its
+//!   version, newer than at `L`; a depth-1 AMT is given iff its root leaf
+//!   version differs from its version at `L`. Each given AMT's commitment is
+//!   recomputed: the one at `L` (none without a base) plus, per changed slot
+//!   (the given keys and child AMTs), the version difference times the slot's
+//!   basis; `(AMT, commitment)` must be in its anchor commit's tree, as must
+//!   every `(key, value)`. Every deeper AMT's parent must be there, and every
+//!   key's AMT; a key keeps its allocation, a new key takes the next free slot.
+//!   So a missing, extra or stale key or AMT changes a recomputed commitment,
+//!   or a version, and is refused.
 //!
-//! [`ImportSession::finalize`] writes every key-value and AMT node at the height
+//! [`ImportSession::finalize`] writes every key-value and AMT node received at the height
 //! of its anchor commit, so that the commit a proof finds as the item's last
 //! writer is the one whose tree holds it. The anchor commits get their id rows,
 //! their state root parts ([`AnchorCommitTable`]) and their auth-change nodes;
@@ -68,6 +75,9 @@ use super::{
     types::{AmtId, AuthChangeKey, AuthChangeNode, CurvePoint, CurvePointWithVersion, LvmtValue},
 };
 
+/// MMR nodes by `(level, index)`.
+type MmrNodes = Vec<((u32, u64), ethereum_types::H256)>;
+
 /// Slot of an AMT leaf holding the version of the child AMT.
 const CHILD_SLOT: usize = 5;
 
@@ -100,9 +110,13 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// Checks that the base of `manifest` is this store's historical tip `L`
     /// (both `None` for an empty store) and, if any, that `L` is an ancestor of
     /// `N`: its state root, read locally, is proven in `N`'s hroot by the
-    /// manifest's MMR nodes. The anchor commits up to `L`'s height are then
-    /// `L`'s ancestors, and must be the local commits at their heights.
-    fn check_base(&self, manifest: &Manifest) -> Result<()> {
+    /// manifest's MMR nodes.
+    ///
+    /// Returns the MMR nodes on `L`'s path in `N`'s MMR, computed from `L`'s
+    /// state root: with the siblings, what proofs at `N` and later need of the
+    /// nodes created between `L` and `N` (any node containing `L` and an
+    /// earlier leaf is on this path).
+    fn check_base(&self, manifest: &Manifest) -> Result<MmrNodes> {
         let reader = self.as_reader()?;
         let tip = reader.historical_tip()?;
         if manifest.base != tip {
@@ -113,7 +127,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             .into());
         }
         let Some((l, l_height)) = tip else {
-            return Ok(());
+            return Ok(vec![]);
         };
         let header = &manifest.header;
         if l_height >= header.height {
@@ -138,20 +152,16 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         if !proof.verify(&manifest.state_root_parts.hroot, &state_root) {
             return Err(SnapshotSyncError::BaseNotAncestor.into());
         }
-        for (c, h, _) in manifest
+        // Only the items last written above L are sent: their anchors are
+        // above it. The others are in the store, the same as at N.
+        if manifest
             .anchor_commits
             .iter()
-            .filter(|(_, h, _)| *h <= l_height)
+            .any(|(_, h, _)| *h <= l_height)
         {
-            match reader.key_value_reader().get_ancestor_at_height(&l, *h) {
-                Ok(local) if local == *c => {}
-                Ok(_) | Err(StorageError::CommitIDNotFound) => {
-                    return Err(invalid("anchor commit below the base is not the local one"))
-                }
-                Err(e) => return Err(e),
-            }
+            return Err(invalid("anchor commit not above the base"));
         }
-        Ok(())
+        Ok(proof.path_nodes(&state_root))
     }
 
     /// Starts importing the snapshot described by an encoded manifest, after
@@ -300,7 +310,18 @@ impl ImportSession {
 
     /// Verifies and applies one encoded chunk. A chunk that fails verification
     /// is refused with [`SnapshotSyncError::Invalid`] and nothing of it is kept.
-    pub fn apply_chunk(&mut self, chunk: &[u8], pp: &AmtParams<PE>) -> Result<Applied> {
+    ///
+    /// `storage` is the store the import goes into: with a base `L`, the items
+    /// not sent are read there, at `L`.
+    pub fn apply_chunk<
+        D: DatabaseTrait<HistoricalTableName>,
+        P: DatabaseTrait<PendingTableName>,
+    >(
+        &mut self,
+        storage: &LvmtStorage<D, P>,
+        chunk: &[u8],
+        pp: &AmtParams<PE>,
+    ) -> Result<Applied> {
         let chunk = SnapshotChunk::from_bytes(chunk)?;
         let id = chunk.id();
         let position = *self
@@ -332,7 +353,7 @@ impl ImportSession {
                 w0_end,
                 flat_kv_pairs,
                 amt_versions,
-            } => self.apply_data(w0_start, w0_end, flat_kv_pairs, amt_versions, pp)?,
+            } => self.apply_data(storage, w0_start, w0_end, flat_kv_pairs, amt_versions, pp)?,
         }
         self.applied[position] = true;
         Ok(Applied::Accepted)
@@ -393,8 +414,20 @@ impl ImportSession {
         }
     }
 
-    fn apply_data(
+    /// Verifies the items of a data chunk: every key and non-root AMT of the
+    /// `w0` range last written above the base `L` (all of them without a base).
+    ///
+    /// A depth-1 AMT is sent iff its version at `N` (in the manifest) differs
+    /// from the one at `L`: versions go up by one per change, so an unsent one
+    /// did not change, nor did anything below it. A sent AMT's commitment is the
+    /// one at `L` plus, per slot that changed, (new version − old version) times
+    /// the slot's basis: the slots of the sent keys and of the sent child AMTs.
+    /// It must be in the AMT's anchor tree, so an omitted, extra or stale key or
+    /// child AMT is refused; an omitted AMT shows in its parent's commitment, or
+    /// for depth 1, in the root leaf versions.
+    fn apply_data<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
         &mut self,
+        storage: &LvmtStorage<D, P>,
         w0_start: u16,
         w0_end: u32,
         flat_kv_pairs: Vec<(Box<[u8]>, LvmtValue, u32)>,
@@ -404,6 +437,30 @@ impl ImportSession {
         let in_range = |w0: u16| (w0_start as u32..w0_end).contains(&(w0 as u32));
         let root_versions = &self.manifest.root_leaf_versions;
 
+        // The state at the base, if any.
+        let reader = storage.as_reader()?;
+        let base = self.manifest.base.map(|(l, _)| l);
+        let local_amts = match base {
+            Some(l) => Some(reader.amt_node_reader().get_versioned_store(&l, false)?),
+            None => None,
+        };
+        let local_keys = match base {
+            Some(l) => Some(reader.key_value_reader().get_versioned_store(&l, false)?),
+            None => None,
+        };
+        let local_slots = match base {
+            Some(l) => Some(reader.slot_alloc_reader().get_versioned_store(&l, false)?),
+            None => None,
+        };
+        let local_amt = |id: &AmtId| -> Result<Option<CurvePointWithVersion>> {
+            match &local_amts {
+                Some(view) => view.get(id),
+                None => Ok(None),
+            }
+        };
+        let local_version =
+            |id: &AmtId| -> Result<u64> { Ok(local_amt(id)?.map_or(0, |point| point.version)) };
+
         let mut amts: BTreeMap<AmtId, (u64, u32)> = BTreeMap::new();
         for (amt_id, version, anchor) in amt_versions {
             if amt_id.is_empty() || !in_range(amt_id[0]) || version == 0 {
@@ -412,27 +469,39 @@ impl ImportSession {
             if amts.insert(amt_id, (version, anchor)).is_some() {
                 return Err(invalid("an AMT twice"));
             }
+            if version <= local_version(&amt_id)? {
+                return Err(invalid("AMT not newer than at the base"));
+            }
         }
         for w0 in w0_start as u32..w0_end {
+            let id = AmtId::root().child(w0 as u16);
             let expected = root_versions[w0 as usize];
-            let given = amts.get(&AmtId::root().child(w0 as u16)).map(|(v, _)| *v);
-            if given.unwrap_or(0) != expected {
+            let sent = amts.get(&id).map(|(v, _)| *v);
+            let ok = if expected == local_version(&id)? {
+                sent.is_none()
+            } else {
+                sent == Some(expected)
+            };
+            if !ok {
                 return Err(invalid("depth-1 AMT version"));
             }
         }
 
-        let mut leaves: BTreeMap<AmtId, BTreeMap<u16, [u64; 6]>> =
+        // Per sent AMT, the changed slots: (leaf, slot) → (old, new version).
+        let mut changes: BTreeMap<AmtId, BTreeMap<(u16, usize), (u64, u64)>> =
             amts.keys().map(|id| (*id, BTreeMap::new())).collect();
         for (amt_id, (version, _)) in &amts {
             if amt_id.len() > 1 {
                 let mut parent = *amt_id;
                 let index = parent.pop().unwrap();
-                let parent_leaves = leaves
+                let old = local_version(amt_id)?;
+                changes
                     .get_mut(&parent)
-                    .ok_or(invalid("AMT without parent"))?;
-                parent_leaves.entry(index).or_default()[CHILD_SLOT] = *version;
+                    .ok_or(invalid("AMT without parent"))?
+                    .insert((index, CHILD_SLOT), (old, *version));
             }
         }
+        let mut new_keys: BTreeMap<AmtId, Vec<u8>> = BTreeMap::new();
         for (key, value, anchor) in &flat_kv_pairs {
             let digest = super::types::key_digest(key);
             if !in_range(u16::from_be_bytes([digest[0], digest[1]])) {
@@ -446,24 +515,69 @@ impl ImportSession {
             if slot as usize >= KEY_SLOT_SIZE {
                 return Err(invalid("key allocation"));
             }
-            let amt_leaves = leaves
+            let old = match &local_keys {
+                Some(view) => match view.get(key)? {
+                    Some(local) => {
+                        if local.allocation != value.allocation {
+                            return Err(invalid("key allocation"));
+                        }
+                        if value.version <= local.version {
+                            return Err(invalid("key not newer than at the base"));
+                        }
+                        local.version
+                    }
+                    None => 0,
+                },
+                None => 0,
+            };
+            if old == 0 {
+                new_keys
+                    .entry(amt_id.child(node_index))
+                    .or_default()
+                    .push(slot);
+            }
+            let amt_changes = changes
                 .get_mut(&amt_id)
                 .ok_or(invalid("key without its AMT"))?;
-            let slot_value = &mut amt_leaves.entry(node_index).or_default()[slot as usize];
-            if *slot_value != 0 {
+            if amt_changes
+                .insert((node_index, slot as usize), (old, value.version))
+                .is_some()
+            {
                 return Err(invalid("two keys in one slot"));
             }
-            *slot_value = value.version;
             if !self.anchored(*anchor, &key_value_hash(key, value)) {
                 return Err(invalid("key not in its anchor tree"));
+            }
+        }
+        // New keys take the next free slots of their leaf, in order.
+        for (node_id, mut slots) in new_keys {
+            let taken = match &local_slots {
+                Some(view) => view.get(&node_id)?.map_or(0, |info| info.keys().len()),
+                None => 0,
+            };
+            slots.sort();
+            if slots
+                .iter()
+                .enumerate()
+                .any(|(i, slot)| *slot as usize != taken + i)
+            {
+                return Err(invalid("gap in the allocated slots of a leaf"));
             }
         }
 
         let mut amt_nodes = Vec::with_capacity(amts.len());
         for (amt_id, (version, anchor)) in amts {
+            let mut bases = vec![];
+            let mut scalars = vec![];
+            for ((index, slot), (old, new)) in &changes[&amt_id] {
+                bases.push(pp.get_basis_power_at(*index as usize)[*slot]);
+                scalars.push(Fr::from(*new) - Fr::from(*old));
+            }
+            let delta = G1::msm(&bases, &scalars).expect("as many scalars as bases");
+            let at_base = local_amt(&amt_id)?.map_or(G1Aff::default(), |p| *p.point.affine());
             let point = CurvePointWithVersion {
                 version,
-                point: CurvePoint::Affine(commitment(pp, &leaves[&amt_id])),
+                point: CurvePoint::Affine((G1::from(at_base) + delta).into_affine()),
             };
             if !self.anchored(anchor, &amt_change_hash(&amt_id, &point)) {
                 return Err(invalid("AMT not in its anchor tree"));
@@ -492,7 +606,7 @@ impl ImportSession {
         if missing > 0 {
             return Err(SnapshotSyncError::Incomplete(missing).into());
         }
-        storage.check_base(&self.manifest)?;
+        let base_path = storage.check_base(&self.manifest)?;
         let Manifest {
             header,
             state_root_parts,
@@ -503,9 +617,7 @@ impl ImportSession {
             ..
         } = self.manifest;
         let (n, height) = (header.commit_id, header.height);
-        // Items anchored up to the base are in the store already: same commits.
         let base_height = base.map(|(_, h)| h);
-        let below_base = |h: u64| base_height.is_some_and(|b| h <= b);
         let pending = storage.key_value_cache.pending_commit_ids();
 
         // Slot allocations, rebuilt from the keys on top of the base's.
@@ -572,10 +684,7 @@ impl ImportSession {
         let mmr_entry = MmrEntry::append(&parent_mmr_peaks, height, &header.state_root);
         pending_write_schema.write::<MmrTable>((Cow::Owned(n), Some(Cow::Owned(mmr_entry))));
         let auth_changes = KeyValueStoreBulks::new(pending_db.view::<AuthChangeTable>()?);
-        for ((c, h, _), tree) in anchor_commits.iter().zip(self.anchor_trees) {
-            if below_base(*h) {
-                continue;
-            }
+        for ((c, _, _), tree) in anchor_commits.iter().zip(self.anchor_trees) {
             auth_changes.commit(
                 *c,
                 tree.into_iter().map(|(k, v)| (k, Some(v))),
@@ -590,11 +699,8 @@ impl ImportSession {
         let historical_db = storage.historical_db.clone();
         let historical_write_schema = D::write_schema();
         let anchor_height = |anchor: u32| anchor_commits[anchor as usize].1;
-        let mut ids: Vec<(u64, CommitID)> = anchor_commits
-            .iter()
-            .filter(|(_, h, _)| !below_base(*h))
-            .map(|(c, h, _)| (*h, *c))
-            .collect();
+        let mut ids: Vec<(u64, CommitID)> =
+            anchor_commits.iter().map(|(c, h, _)| (*h, *c)).collect();
         if !ids.iter().any(|(_, c)| *c == n) {
             ids.push((height, n));
         }
@@ -608,9 +714,6 @@ impl ImportSession {
         }
         let mut key_values: BTreeMap<u64, HashMap<Box<[u8]>, LvmtValue>> = BTreeMap::new();
         for (key, value, anchor) in self.key_values {
-            if below_base(anchor_height(anchor)) {
-                continue;
-            }
             key_values
                 .entry(anchor_height(anchor))
                 .or_default()
@@ -623,9 +726,6 @@ impl ImportSession {
         )?;
         let mut amt_nodes: BTreeMap<u64, HashMap<AmtId, CurvePointWithVersion>> = BTreeMap::new();
         for (amt_id, point, anchor) in self.amt_nodes {
-            if below_base(anchor_height(anchor)) {
-                continue;
-            }
             amt_nodes
                 .entry(anchor_height(anchor))
                 .or_default()
@@ -646,14 +746,14 @@ impl ImportSession {
             NonEmpty::new(allocations),
             &historical_write_schema,
         )?;
-        for (c, h, parts) in &anchor_commits {
-            if *c != n && !below_base(*h) {
+        for (c, _, parts) in &anchor_commits {
+            if *c != n {
                 historical_write_schema
                     .write::<AnchorCommitTable>((Cow::Owned(*c), Some(Cow::Owned(parts.clone()))));
             }
         }
         let parent_peaks = peak_positions(height).into_iter().zip(parent_mmr_peaks);
-        for ((level, index), hash) in mmr_nodes.into_iter().chain(parent_peaks) {
+        for ((level, index), hash) in mmr_nodes.into_iter().chain(parent_peaks).chain(base_path) {
             historical_write_schema.write::<MmrNodeTable>((
                 Cow::Owned(MmrNodeKey(level, index)),
                 Some(Cow::Owned(hash)),
