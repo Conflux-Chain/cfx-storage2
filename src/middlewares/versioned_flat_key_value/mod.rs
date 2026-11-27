@@ -45,7 +45,9 @@ use self::history_indices_cache::HistoryIndexCache;
 use self::table_schema::{HistoryChangeTable, HistoryIndicesTable, VersionedKeyValueSchema};
 pub use pending_part::VersionedMap;
 
-use super::commit_id_schema::HistoryNumberSchema;
+use super::commit_id_schema::{
+    readable_range_containing, HistoryNumberSchema, ReadableRangeSchema,
+};
 use super::ChangeKey;
 use super::CommitIDSchema;
 use crate::backends::{
@@ -98,6 +100,7 @@ pub struct VersionedStore<
     commit_id_table: TableReader<'db, CommitIDSchema>,
     history_number_table: TableReader<'db, HistoryNumberSchema>,
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
+    readable_range_table: TableReader<'db, ReadableRangeSchema>,
 }
 
 /// Read-only variant of [`VersionedStore`] that holds a shared reference to the pending part.
@@ -114,6 +117,7 @@ pub struct VersionedStoreReader<
     commit_id_table: TableReader<'db, CommitIDSchema>,
     history_number_table: TableReader<'db, HistoryNumberSchema>,
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
+    readable_range_table: TableReader<'db, ReadableRangeSchema>,
 }
 
 impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
@@ -127,12 +131,14 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
         }
     }
 
+    /// See [`VersionedStoreReader::query_commit_existence`].
     pub fn query_commit_existence(&self, commit: &CommitID) -> Result<bool> {
-        if self.pending_part.contains_commit_id(commit) {
-            return Ok(true);
-        }
+        self.as_reader().query_commit_existence(commit)
+    }
 
-        self.is_in_historical_part(commit)
+    /// See [`VersionedStoreReader::readable_range_of`].
+    pub fn readable_range_of(&self, commit: &CommitID) -> Result<Option<(u64, u64)>> {
+        self.as_reader().readable_range_of(commit)
     }
 
     pub fn get_height_of_root(&self) -> u64 {
@@ -152,6 +158,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
             commit_id_table: self.commit_id_table.clone(),
             history_number_table: self.history_number_table.clone(),
             change_history_table: self.change_history_table.clone(),
+            readable_range_table: self.readable_range_table.clone(),
         }
     }
 
@@ -223,6 +230,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
         let commit_id_table = db.view::<CommitIDSchema>()?;
         let history_number_table = db.view::<HistoryNumberSchema>()?;
         let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
+        let readable_range_table = db.view::<ReadableRangeSchema>()?;
 
         let versioned_store = VersionedStore {
             pending_part,
@@ -230,6 +238,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
             commit_id_table,
             history_number_table,
             change_history_table,
+            readable_range_table,
         };
 
         Ok(versioned_store)
@@ -271,15 +280,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
         commit: &CommitID,
         key: &T::Key,
     ) -> Result<Option<(CommitID, Option<T::Value>)>> {
-        get_last_modified(
-            &*self.pending_part,
-            &self.commit_id_table,
-            &self.history_number_table,
-            &self.history_index_table,
-            &self.change_history_table,
-            commit,
-            key,
-        )
+        self.as_reader().get_with_last_modified(commit, key)
     }
 
     fn get_historical_part(
@@ -404,12 +405,49 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         }
     }
 
+    /// Whether the state at `commit` is in the store and readable: `commit` is
+    /// pending, or historical at a height in a readable range (see
+    /// [`ReadableRangeSchema`]).
     pub fn query_commit_existence(&self, commit: &CommitID) -> Result<bool> {
         if self.pending_part.contains_commit_id(commit) {
             return Ok(true);
         }
+        Ok(self.readable_range_of(commit)?.is_some())
+    }
 
-        self.is_in_historical_part(commit)
+    /// The readable range of heights `[start, end]` containing `commit`, or
+    /// `None` if the state at `commit` is not readable or `commit` is unknown. A
+    /// pending commit is in the open range at the top.
+    pub fn readable_range_of(&self, commit: &CommitID) -> Result<Option<(u64, u64)>> {
+        let height = if let Some(height) = self.pending_part.get_height_of_commit(commit) {
+            height
+        } else {
+            match self.commit_id_table.get(commit)? {
+                Some(n) => history_number_to_height(n.into_owned()),
+                None => return Ok(None),
+            }
+        };
+        readable_range_containing(&*self.readable_range_table, height)
+    }
+
+    /// Errs with [`StorageError::StateUnavailable`] unless the state at the
+    /// historical commit `commit`, at `history_number`, is readable.
+    pub(super) fn check_readable(
+        &self,
+        commit: &CommitID,
+        history_number: HistoryNumber,
+    ) -> Result<()> {
+        if self.pending_part.get_parent_of_root() == Some(*commit)
+            || readable_range_containing(
+                &*self.readable_range_table,
+                history_number_to_height(history_number),
+            )?
+            .is_some()
+        {
+            Ok(())
+        } else {
+            Err(StorageError::StateUnavailable(*commit))
+        }
     }
 
     pub fn get_height_of_root(&self) -> u64 {
@@ -428,6 +466,7 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         let commit_id_table = db.view::<CommitIDSchema>()?;
         let history_number_table = db.view::<HistoryNumberSchema>()?;
         let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
+        let readable_range_table = db.view::<ReadableRangeSchema>()?;
 
         Ok(VersionedStoreReader {
             pending_part,
@@ -435,6 +474,7 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
             commit_id_table,
             history_number_table,
             change_history_table,
+            readable_range_table,
         })
     }
 
@@ -444,6 +484,10 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         commit: &CommitID,
         key: &T::Key,
     ) -> Result<Option<(CommitID, Option<T::Value>)>> {
+        if !self.pending_part.contains_commit_id(commit) {
+            let history_number = self.get_history_number_by_commit_id(*commit)?;
+            self.check_readable(commit, history_number)?;
+        }
         get_last_modified(
             &*self.pending_part,
             &self.commit_id_table,
@@ -824,12 +868,37 @@ pub fn confirm_maps_to_history<
     to_confirm_maps: NonEmpty<HashMap<T::Key, impl Into<Option<T::Value>>>>,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<()> {
+    confirm_maps_at_heights_to_history::<D, T>(
+        db,
+        to_confirm_maps
+            .into_iter()
+            .enumerate()
+            .map(|(delta_height, map)| (to_confirm_start_height + delta_height as u64, map)),
+        historical_write_schema,
+    )
+}
+
+/// Like [`confirm_maps_to_history`], but each map at a given height, the heights
+/// increasing and not necessarily consecutive. Heights in between get no change.
+pub fn confirm_maps_at_heights_to_history<
+    D: DatabaseTrait<HistoricalTableName>,
+    T: VersionedKeyValueSchema,
+>(
+    db: Arc<D>,
+    to_confirm_maps: impl IntoIterator<Item = (u64, HashMap<T::Key, impl Into<Option<T::Value>>>)>,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<()> {
     let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
     let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
 
     let mut history_index_cache = HistoryIndexCache::new();
-    for (delta_height, updates) in to_confirm_maps.into_iter().enumerate() {
-        let height = to_confirm_start_height + delta_height as u64;
+    let mut previous_height = None;
+    for (height, updates) in to_confirm_maps {
+        assert!(
+            previous_height < Some(height),
+            "heights to confirm must increase"
+        );
+        previous_height = Some(height);
         let history_number = height_to_history_number(height);
 
         let commit_data = updates

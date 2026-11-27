@@ -50,6 +50,8 @@ pub enum StorageError {
 
     #[error("MMR entry not found for commit {0:?}")]
     MmrEntryNotFound(crate::middlewares::CommitID),
+    #[error("the state at {0:?} is not readable: it is outside the readable ranges")]
+    StateUnavailable(crate::middlewares::CommitID),
     #[error("proof unavailable: {0}")]
     ProofUnavailable(String),
     #[error("snapshot sync: {0}")]
@@ -152,6 +154,7 @@ impl PartialEq for StorageError {
             (InvalidConfig(e1), InvalidConfig(e2)) => e1 == e2,
             (DbInitError(e1), DbInitError(e2)) => e1 == e2,
             (MmrEntryNotFound(e1), MmrEntryNotFound(e2)) => e1 == e2,
+            (StateUnavailable(e1), StateUnavailable(e2)) => e1 == e2,
             (ProofUnavailable(e1), ProofUnavailable(e2)) => e1 == e2,
             (SnapshotSync(e1), SnapshotSync(e2)) => e1 == e2,
 
@@ -170,6 +173,7 @@ impl PartialEq for StorageError {
             (InvalidConfig(_), _) => false,
             (DbInitError(_), _) => false,
             (MmrEntryNotFound(_), _) => false,
+            (StateUnavailable(_), _) => false,
             (ProofUnavailable(_), _) => false,
             (SnapshotSync(_), _) => false,
         }

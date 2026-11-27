@@ -31,7 +31,7 @@ use crate::{
 use super::{
     auth_changes::AuthChangeTable,
     checkpoint::{ProofConfig, RootLeafCheckpointTable, RootLeafVersions},
-    storage::{delete_discarded_commit_rows, LvmtStore, LvmtStoreReader},
+    storage::{delete_discarded_commit_rows, LvmtStore, LvmtStoreReader, ProofTables},
     table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
     types::{AmtId, CurvePointWithVersion},
 };
@@ -561,7 +561,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             VersionedStoreReader::new(self.historical_db.clone(), &self.slot_alloc_cache)?;
         let auth_changes =
             KeyValueStoreBulks::new(Arc::new(self.pending_db.view::<AuthChangeTable>()?));
-        let checkpoints = self.historical_db.view::<RootLeafCheckpointTable>()?;
+        let tables = ProofTables::new(&self.historical_db)?;
 
         Ok(LvmtStoreReader::new(
             self.pending_db.clone(),
@@ -569,7 +569,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             amt_node_reader,
             slot_alloc_reader,
             auth_changes,
-            checkpoints,
+            tables,
             self.proof_config,
         ))
     }
@@ -586,7 +586,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         let auth_changes =
             KeyValueStoreBulks::new(Arc::new(self.pending_db.view::<AuthChangeTable>()?));
 
-        let checkpoints = self.historical_db.view::<RootLeafCheckpointTable>()?;
+        let tables = ProofTables::new(&self.historical_db)?;
 
         Ok(LvmtStore::new(
             self.pending_db.clone(),
@@ -594,7 +594,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             amt_node_store,
             slot_alloc_store,
             auth_changes,
-            checkpoints,
+            tables,
             self.proof_config,
         ))
     }

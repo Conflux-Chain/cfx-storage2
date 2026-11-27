@@ -42,12 +42,28 @@ pub struct CacheMetrics {
 }
 
 pub fn open_database<P: AsRef<Path>>(num_cols: u32, path: P) -> Result<kvdb_rocksdb::Database> {
+    open_database_with_budgets(num_cols, num_cols, path)
+}
+
+/// Columns `0..num_budgeted` share the total memory budget; each later column
+/// gets [`SMALL_COLUMN_MEMORY_BUDGET`] MiB.
+fn open_database_with_budgets<P: AsRef<Path>>(
+    num_cols: u32,
+    num_budgeted: u32,
+    path: P,
+) -> Result<kvdb_rocksdb::Database> {
+    const SMALL_COLUMN_MEMORY_BUDGET: usize = 8;
     let mut config = DatabaseConfig::with_columns(num_cols);
     let total_memory_budget = 8 * 1024;
-    let column_memory_budget = total_memory_budget / num_cols as usize;
+    let column_memory_budget = total_memory_budget / num_budgeted as usize;
     let mut map = HashMap::new();
     for i in 0..num_cols {
-        map.insert(i, column_memory_budget);
+        let budget = if i < num_budgeted {
+            column_memory_budget
+        } else {
+            SMALL_COLUMN_MEMORY_BUDGET
+        };
+        map.insert(i, budget);
     }
     config.memory_budget = map;
 
@@ -218,7 +234,7 @@ pub struct WrappedRocksDb<TN: TableNameTrait> {
 
 impl<TN: TableNameTrait> WrappedRocksDb<TN> {
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        let db = open_database(TN::num_tables(), db_path)?;
+        let db = open_database_with_budgets(TN::num_tables(), TN::num_budgeted_tables(), db_path)?;
 
         Ok(Self {
             inner: Arc::new(db),

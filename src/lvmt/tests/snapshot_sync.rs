@@ -931,3 +931,201 @@ fn decoded_value(chunk: &SnapshotChunk, i: usize) -> crate::lvmt::types::LvmtVal
         _ => unreachable!(),
     }
 }
+
+/// Keys of the sender of [`sender_for_import`] to prove at `N` and later: keys of
+/// the first commit (anchored at height 0), colliding keys (in AMTs below depth
+/// 1), keys of later commits, an overwritten key, a deleted key, and keys never
+/// written.
+fn keys_to_prove() -> Vec<Box<[u8]>> {
+    let mut keys: Vec<Box<[u8]>> = vec![];
+    keys.extend(
+        (0..3000u64)
+            .step_by(397)
+            .map(|i| u64_to_boxed_u8(1_000_000 + i)),
+    );
+    keys.extend([1u8, 5, 6, 13, 26].map(colliding_key));
+    keys.extend([10, 14, 20, 21, 30, 40, 44, 50].map(u64_to_boxed_u8));
+    keys.extend([7, 9_999_999].map(u64_to_boxed_u8));
+    keys.push(colliding_key(27));
+    keys
+}
+
+/// Proves every key of [`keys_to_prove`] at `commit` on both stores: the proofs
+/// are the same and verify against `commit`'s state root.
+fn assert_same_proofs(sender: &Db, receiver: &Db, commit: CommitID) {
+    let state_root = receiver
+        .as_reader()
+        .unwrap()
+        .get_state_root(commit)
+        .unwrap()
+        .unwrap();
+    for key in keys_to_prove() {
+        let expected = sender
+            .as_reader()
+            .unwrap()
+            .get_with_proof(commit, &key, &AMT)
+            .unwrap();
+        let got = receiver
+            .as_reader()
+            .unwrap()
+            .get_with_proof(commit, &key, &AMT)
+            .unwrap();
+        assert_eq!(got, expected, "{key:?}");
+        assert_eq!(
+            crate::lvmt::proof::verify_lvmt_proof(&AMT, &state_root, &key, &got.1),
+            Ok(got.0.clone())
+        );
+    }
+}
+
+/// The same changes on top of `parent` on both stores, three times; the ids of
+/// the new commits.
+fn commit_on_both(sender: &mut Db, receiver: &mut Db, parent: CommitID) -> Vec<CommitID> {
+    let mut parent = parent;
+    let mut out = vec![];
+    for round in 0..3u64 {
+        let id = CommitID::repeat_byte(0x70 + round as u8);
+        let changes = || {
+            vec![
+                (
+                    u64_to_boxed_u8(1_000_000 + round),
+                    Some(u64_to_boxed_u8(77)),
+                ),
+                (colliding_key(2 + round as u8), Some(u64_to_boxed_u8(78))),
+                (
+                    u64_to_boxed_u8(5_000_000 + round),
+                    Some(u64_to_boxed_u8(round)),
+                ),
+            ]
+            .into_iter()
+        };
+        let on_sender = sender
+            .as_manager()
+            .unwrap()
+            .commit(Some(parent), id, changes(), &AMT)
+            .unwrap();
+        let on_receiver = receiver
+            .as_manager()
+            .unwrap()
+            .commit(Some(parent), id, changes(), &AMT)
+            .unwrap();
+        assert_eq!(on_receiver, on_sender);
+        out.push(id);
+        parent = id;
+    }
+    out
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_import_writes_items_at_their_anchors() {
+    let (mut sender, main) = sender_for_import();
+    let n = main[4];
+    let (manifest, chunks) = export_with(&sender, n, IMPORT_BUDGET);
+    let mut receiver = new_db();
+    assert_eq!(import(&mut receiver, &manifest, &chunks), n);
+
+    // Every item's last writer is its anchor commit, as on the sender.
+    let anchors: Vec<CommitID> = Manifest::from_bytes(&manifest)
+        .unwrap()
+        .anchor_commits
+        .iter()
+        .map(|(c, _, _)| *c)
+        .collect();
+    assert!(anchors.len() >= 4, "{}", anchors.len());
+    {
+        let (keys, amts, _, _) = full_state(&sender, n);
+        let (s, r) = (sender.as_reader().unwrap(), receiver.as_reader().unwrap());
+        for (key, _) in &keys {
+            let got = r.get_key_last_modified(n, key).unwrap();
+            assert_eq!(got, s.get_key_last_modified(n, key).unwrap());
+            assert!(anchors.contains(&got.unwrap().0));
+        }
+        for (amt_id, _) in amts.iter().filter(|(id, _)| !id.is_empty()) {
+            let got = r.get_amt_last_modified(n, amt_id).unwrap();
+            assert_eq!(got, s.get_amt_last_modified(n, amt_id).unwrap());
+            assert!(anchors.contains(&got.unwrap().0));
+        }
+    }
+
+    // Proofs at N, including items anchored below it.
+    assert_same_proofs(&sender, &receiver, n);
+
+    // The anchor commits below N are not readable.
+    {
+        let r = receiver.as_reader().unwrap();
+        for c in anchors.iter().filter(|c| **c != n) {
+            assert!(!r.query_commit_existence(c).unwrap());
+            assert_eq!(r.get_state_root(*c).unwrap(), None);
+            assert_eq!(r.readable_range_of(c).unwrap(), None);
+            assert!(matches!(
+                r.key_value_reader().get_versioned_store(c, false),
+                Err(StorageError::StateUnavailable(x)) if x == *c
+            ));
+            assert!(matches!(
+                r.get_key_last_modified(*c, &u64_to_boxed_u8(1_000_000)),
+                Err(StorageError::StateUnavailable(_))
+            ));
+            assert!(r.get(*c, u64_to_boxed_u8(1_000_000)).is_err());
+            assert!(r
+                .get_with_proof(*c, &u64_to_boxed_u8(1_000_000), &AMT)
+                .is_err());
+            assert_eq!(
+                r.state_root_parts(*c).unwrap(),
+                sender.as_reader().unwrap().state_root_parts(*c).unwrap()
+            );
+        }
+        assert!(r.query_commit_existence(&n).unwrap());
+        assert_eq!(r.readable_range_of(&n).unwrap(), Some((5, u64::MAX)));
+    }
+
+    // Commits on top: the same proofs, pending and once historical (the older
+    // ones below the tip, from the tip without crossing N).
+    let next = commit_on_both(&mut sender, &mut receiver, n);
+    assert_same_proofs(&sender, &receiver, next[2]);
+    for db in [&mut sender, &mut receiver] {
+        db.confirmed_pending_to_history_with_commit_id(next[2])
+            .unwrap();
+    }
+    for c in [n, next[0], next[1]] {
+        assert_same_proofs(&sender, &receiver, c);
+        assert_eq!(
+            receiver
+                .as_reader()
+                .unwrap()
+                .get_root_leaf_versions(c)
+                .unwrap(),
+            sender
+                .as_reader()
+                .unwrap()
+                .get_root_leaf_versions(c)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn test_lvmt_snapshot_sync_export_from_an_imported_store() {
+    let (mut sender, main) = sender_for_import();
+    let n = main[4];
+    let (manifest, chunks) = export_with(&sender, n, IMPORT_BUDGET);
+    let mut receiver = new_db();
+    import(&mut receiver, &manifest, &chunks);
+
+    // N itself, then a commit above it whose anchors are partly below N.
+    let mut third = new_db();
+    let (manifest, chunks) = export_with(&receiver, n, IMPORT_BUDGET);
+    assert_eq!(import(&mut third, &manifest, &chunks), n);
+    assert_eq!(full_state(&third, n), full_state(&sender, n));
+
+    let next = commit_on_both(&mut sender, &mut receiver, n);
+    let q = next[1];
+    let (manifest, chunks) = export_with(&receiver, q, IMPORT_BUDGET);
+    assert_eq!(
+        Manifest::from_bytes(&manifest).unwrap(),
+        Manifest::from_bytes(&export_with(&sender, q, IMPORT_BUDGET).0).unwrap()
+    );
+    let mut fourth = new_db();
+    assert_eq!(import(&mut fourth, &manifest, &chunks), q);
+    assert_eq!(full_state(&fourth, q), full_state(&sender, q));
+    assert_same_proofs(&sender, &fourth, q);
+}

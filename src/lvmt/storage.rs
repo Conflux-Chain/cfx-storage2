@@ -11,18 +11,26 @@ use super::{
     auth_changes::{amt_change_hash, key_value_hash, process_dump_items, AuthChangeTable},
     checkpoint::{ProofConfig, RootLeafCheckpointTable, ROOT_LEAF_COUNT},
     crypto::PE,
-    mmr::{bag_peaks, creating_leaf, MmrEntry, MmrProof, MmrTable, EMPTY_HROOT},
-    state_root::{compute_state_root, StateRoot, StateRootTable, EMPTY_AUTH_CHANGE_ROOT},
+    mmr::{
+        bag_peaks, creating_leaf, peak_positions, MmrEntry, MmrNodeKey, MmrNodeTable, MmrProof,
+        MmrTable, EMPTY_HROOT,
+    },
+    state_root::{
+        compute_state_root, AnchorCommitTable, StateRoot, StateRootTable, EMPTY_AUTH_CHANGE_ROOT,
+    },
     table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
     types::{
         AllocatePosition, AmtId, AmtNodeId, AuthChangeKey, AuthChangeNode, CurvePointWithVersion,
     },
 };
 use crate::{
-    backends::{DatabaseTrait, PendingTableName, TableRead, TableReader, WriteSchemaTrait},
+    backends::{
+        DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, TableReader,
+        WriteSchemaTrait,
+    },
     errors::Result,
     lvmt::types::{compute_amt_node_id, AllocationKeyInfo, KEY_SLOT_SIZE},
-    middlewares::{table_schema::KeyValueSnapshotRead, CommitID},
+    middlewares::{history_number_to_height, table_schema::KeyValueSnapshotRead, CommitID},
     traits::KeyValueStoreBulksTrait,
     StorageError,
 };
@@ -39,8 +47,26 @@ pub struct LvmtStore<'cache, 'db, P: DatabaseTrait<PendingTableName>> {
     amt_node_store: VersionedStore<'cache, 'db, AmtNodes, P>,
     slot_alloc_store: VersionedStore<'cache, 'db, SlotAllocations, P>,
     auth_changes: KeyValueStoreBulks<'static, AuthChangeTable>,
-    checkpoints: TableReader<'static, RootLeafCheckpointTable>,
+    tables: ProofTables,
     proof_config: ProofConfig,
+}
+
+/// The historical-db tables proofs read besides the versioned stores.
+#[derive(Clone)]
+pub struct ProofTables {
+    pub(super) checkpoints: TableReader<'static, RootLeafCheckpointTable>,
+    pub(super) anchor_commits: TableReader<'static, AnchorCommitTable>,
+    pub(super) mmr_nodes: TableReader<'static, MmrNodeTable>,
+}
+
+impl ProofTables {
+    pub fn new<D: DatabaseTrait<HistoricalTableName>>(historical_db: &Arc<D>) -> Result<Self> {
+        Ok(Self {
+            checkpoints: historical_db.view::<RootLeafCheckpointTable>()?,
+            anchor_commits: historical_db.view::<AnchorCommitTable>()?,
+            mmr_nodes: historical_db.view::<MmrNodeTable>()?,
+        })
+    }
 }
 
 const ALLOC_START_VERSION: u64 = 1;
@@ -56,7 +82,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStore<'cache, 'db, P> 
             amt_node_reader: self.amt_node_store.as_reader(),
             slot_alloc_reader: self.slot_alloc_store.as_reader(),
             auth_changes: self.auth_changes.clone(),
-            checkpoints: self.checkpoints.clone(),
+            tables: self.tables.clone(),
             proof_config: self.proof_config,
         }
     }
@@ -173,7 +199,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStore<'cache, 'db, P> 
         amt_node_store: VersionedStore<'cache, 'db, AmtNodes, P>,
         slot_alloc_store: VersionedStore<'cache, 'db, SlotAllocations, P>,
         auth_changes: KeyValueStoreBulks<'static, AuthChangeTable>,
-        checkpoints: TableReader<'static, RootLeafCheckpointTable>,
+        tables: ProofTables,
         proof_config: ProofConfig,
     ) -> Self {
         Self {
@@ -182,7 +208,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStore<'cache, 'db, P> 
             amt_node_store,
             slot_alloc_store,
             auth_changes,
-            checkpoints,
+            tables,
             proof_config,
         }
     }
@@ -295,7 +321,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStore<'_, '_, P> {
         pp: &AmtParams<PE>,
     ) -> Result<StateRoot> {
         // TODO
-        
+
         let (amt_node_view, slot_alloc_view, key_value_view) = if let Some(old_commit) = old_commit
         {
             // dbg!("1");
@@ -653,7 +679,7 @@ pub struct LvmtStoreReader<'cache, 'db, P: DatabaseTrait<PendingTableName>> {
     amt_node_reader: VersionedStoreReader<'cache, 'db, AmtNodes, P>,
     slot_alloc_reader: VersionedStoreReader<'cache, 'db, SlotAllocations, P>,
     auth_changes: KeyValueStoreBulks<'static, AuthChangeTable>,
-    checkpoints: TableReader<'static, RootLeafCheckpointTable>,
+    pub(super) tables: ProofTables,
     proof_config: ProofConfig,
 }
 
@@ -665,7 +691,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         amt_node_reader: VersionedStoreReader<'cache, 'db, AmtNodes, P>,
         slot_alloc_reader: VersionedStoreReader<'cache, 'db, SlotAllocations, P>,
         auth_changes: KeyValueStoreBulks<'static, AuthChangeTable>,
-        checkpoints: TableReader<'static, RootLeafCheckpointTable>,
+        tables: ProofTables,
         proof_config: ProofConfig,
     ) -> Self {
         Self {
@@ -674,14 +700,21 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
             amt_node_reader,
             slot_alloc_reader,
             auth_changes,
-            checkpoints,
+            tables,
             proof_config,
         }
     }
 
-    /// Get the state root of the given commit.
-    /// If not found in the pending persistence db, return `None`.
+    /// Get the state root of the given commit, or `None` if its state is not in
+    /// the store or not readable (like [`Self::query_commit_existence`]).
     pub fn get_state_root(&self, commit: CommitID) -> Result<Option<StateRoot>> {
+        if !self.query_commit_existence(&commit)? {
+            return Ok(None);
+        }
+        self.stored_state_root(commit)
+    }
+
+    fn stored_state_root(&self, commit: CommitID) -> Result<Option<StateRoot>> {
         let state_root_view = Arc::new(self.pending_persistence_backend.view::<StateRootTable>()?);
         Ok(state_root_view.get(&commit)?.map(|x| x.into_owned()))
     }
@@ -710,7 +743,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
     /// `None` if the commit is unknown to the pending persistence db (i.e. its
     /// state root is not recorded).
     pub fn get_auth_change_root(&self, commit: CommitID) -> Result<Option<H256>> {
-        if self.get_state_root(commit)?.is_none() {
+        if self.stored_state_root(commit)?.is_none() {
             return Ok(None);
         }
         Ok(Some(
@@ -744,10 +777,53 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         if height == 0 {
             return Ok(EMPTY_HROOT);
         }
-        let parent = self
+        Ok(bag_peaks(height, &self.parent_mmr_peaks(commit, height)?))
+    }
+
+    /// The MMR entry of the ancestor-or-self of `commit` at `height`, if that
+    /// ancestor and its entry are stored.
+    fn ancestor_mmr_entry(&self, commit: CommitID, height: u64) -> Result<Option<MmrEntry>> {
+        match self
             .key_value_reader
-            .get_ancestor_at_height(&commit, height - 1)?;
-        Ok(bag_peaks(height, &self.mmr_entry(parent)?.peaks))
+            .get_ancestor_at_height(&commit, height)
+        {
+            Ok(ancestor) => self.get_mmr_entry(ancestor),
+            Err(StorageError::CommitIDNotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The MMR peaks over the ancestors of `commit` (at `height > 0`): from its
+    /// parent's MMR entry, or, if the parent is not stored (below an imported
+    /// commit), one by one from [`MmrNodeTable`].
+    pub(super) fn parent_mmr_peaks(&self, commit: CommitID, height: u64) -> Result<Vec<H256>> {
+        if let Some(entry) = self.ancestor_mmr_entry(commit, height - 1)? {
+            return Ok(entry.peaks);
+        }
+        peak_positions(height)
+            .into_iter()
+            .map(|(level, index)| self.stored_mmr_node(level, index))
+            .collect()
+    }
+
+    /// MMR node `(level, index)` on the chain of `commit`: created by the
+    /// ancestor at [`creating_leaf`], or from [`MmrNodeTable`] if that ancestor
+    /// or its entry is not stored.
+    fn mmr_node(&self, commit: CommitID, level: u32, index: u64) -> Result<H256> {
+        match self.ancestor_mmr_entry(commit, creating_leaf(level, index))? {
+            Some(entry) => Ok(entry.created[level as usize]),
+            None => self.stored_mmr_node(level, index),
+        }
+    }
+
+    fn stored_mmr_node(&self, level: u32, index: u64) -> Result<H256> {
+        Ok(*self
+            .tables
+            .mmr_nodes
+            .get(&MmrNodeKey(level, index))?
+            .ok_or_else(|| {
+                StorageError::ProofUnavailable(format!("MMR node ({level}, {index}) not stored"))
+            })?)
     }
 
     /// Proof that the state root of `ancestor`, a strict ancestor of `commit`, is
@@ -768,21 +844,13 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         let siblings = MmrProof::sibling_positions(leaf_count, leaf_index)
             .expect("leaf_index < leaf_count")
             .into_iter()
-            .map(|(level, index)| {
-                let creator = self
-                    .key_value_reader
-                    .get_ancestor_at_height(&commit, creating_leaf(level, index))?;
-                Ok(self.mmr_entry(creator)?.created[level as usize])
-            })
+            .map(|(level, index)| self.mmr_node(commit, level, index))
             .collect::<Result<_>>()?;
-        let parent = self
-            .key_value_reader
-            .get_ancestor_at_height(&commit, leaf_count - 1)?;
         Ok(MmrProof {
             leaf_count,
             leaf_index,
             siblings,
-            peaks: self.mmr_entry(parent)?.peaks,
+            peaks: self.parent_mmr_peaks(commit, leaf_count)?,
         })
     }
 
@@ -884,6 +952,13 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
             return Ok(versions);
         }
         let tip_n = self.amt_node_reader.get_history_number_by_commit_id(tip)?;
+        // A base must be in the readable range of `commit`: across a range
+        // boundary, the commits in between are not all stored.
+        let (start, end) = self
+            .amt_node_reader
+            .readable_range_of(&commit)?
+            .ok_or(StorageError::StateUnavailable(commit))?;
+        let in_range = |n: u64| (start..=end).contains(&history_number_to_height(n));
 
         // Candidate bases with their costs, in commits to scan. Reading the tip
         // costs about as much as scanning `TIP_READ_COST` commits, reading every
@@ -892,11 +967,14 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         const DIRECT_READ_COST: u64 = 500;
         let s = self.proof_config.checkpoint_interval;
         let floor = q - q % s;
-        let mut candidates = vec![
-            (q - floor, Some(floor)),
-            ((tip_n - q) + TIP_READ_COST, None),
-        ];
-        if floor + s <= tip_n {
+        let mut candidates = vec![];
+        if in_range(floor) {
+            candidates.push((q - floor, Some(floor)));
+        }
+        if in_range(tip_n) {
+            candidates.push(((tip_n - q) + TIP_READ_COST, None));
+        }
+        if floor + s <= tip_n && in_range(floor + s) {
             candidates.push((floor + s - q, Some(floor + s)));
         }
         candidates.sort();
@@ -908,7 +986,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
             }
             match checkpoint {
                 Some(n) => {
-                    if let Some(stored) = self.checkpoints.get(&n)? {
+                    if let Some(stored) = self.tables.checkpoints.get(&n)? {
                         versions = stored.into_owned().0;
                         base = Some(n);
                         break;
@@ -1009,8 +1087,18 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         height > height_of_root
     }
 
+    /// Whether the state at `commit` is in the store and readable: pending, or
+    /// historical in a readable range. An anchor commit below an imported commit
+    /// is stored, but its state is not readable.
     pub fn query_commit_existence(&self, commit: &CommitID) -> Result<bool> {
         self.key_value_reader.query_commit_existence(commit)
+    }
+
+    /// The readable range of heights `[start, end]` containing `commit`, `end`
+    /// being `u64::MAX` for the range at the top; `None` if the state at
+    /// `commit` is not readable or `commit` is unknown.
+    pub fn readable_range_of(&self, commit: &CommitID) -> Result<Option<(u64, u64)>> {
+        self.key_value_reader.readable_range_of(commit)
     }
 
     pub fn proof_config(&self) -> ProofConfig {

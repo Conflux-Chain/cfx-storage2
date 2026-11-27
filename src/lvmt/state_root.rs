@@ -1,12 +1,18 @@
 use blake2::{Blake2s, Digest};
 use ethereum_types::H256;
 
+use std::borrow::Cow;
+
 use crate::{
-    backends::{serde::Encode, PendingTableName, TableSchema},
+    backends::{
+        serde::{Decode, Encode},
+        HistoricalTableName, PendingTableName, TableSchema,
+    },
+    errors::{DecResult, DecodeError},
     middlewares::CommitID,
 };
 
-use super::types::CurvePointWithVersion;
+use super::{proof::StateRootParts, types::CurvePointWithVersion};
 
 pub type StateRoot = H256;
 
@@ -46,4 +52,44 @@ impl TableSchema for StateRootTable {
 
     type Key = CommitID;
     type Value = StateRoot;
+}
+
+/// `commit id → state root parts` of the anchor commits whose state is not
+/// readable: the commits that last wrote an item of an imported commit, below
+/// it. Their items are in the store, at their heights, and their auth-change
+/// trees in the pending db; their state roots, parents' MMR entries and root
+/// commitments are not. In the historical db.
+#[derive(Clone, Copy)]
+pub struct AnchorCommitTable;
+
+impl TableSchema for AnchorCommitTable {
+    type TableName = HistoricalTableName;
+    const NAME: HistoricalTableName = HistoricalTableName::AnchorCommit;
+
+    type Key = CommitID;
+    type Value = StateRootParts;
+}
+
+impl Encode for StateRootParts {
+    fn encode(&self) -> Cow<[u8]> {
+        let mut out = self.root_commitment.encode().into_owned();
+        out.extend_from_slice(self.auth_change_root.as_bytes());
+        out.extend_from_slice(self.hroot.as_bytes());
+        Cow::Owned(out)
+    }
+}
+
+impl Decode for StateRootParts {
+    fn decode(input: &[u8]) -> DecResult<Cow<Self>> {
+        let split = input
+            .len()
+            .checked_sub(64)
+            .ok_or(DecodeError::IncorrectLength)?;
+        let (commitment, hashes) = input.split_at(split);
+        Ok(Cow::Owned(StateRootParts {
+            root_commitment: CurvePointWithVersion::decode(commitment)?.into_owned(),
+            auth_change_root: H256::from_slice(&hashes[..32]),
+            hroot: H256::from_slice(&hashes[32..]),
+        }))
+    }
 }

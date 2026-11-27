@@ -409,8 +409,18 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
         Ok(())
     }
 
-    /// The state root parts of `commit`.
+    /// The state root parts of `commit`: computed from its state if readable;
+    /// else, for an anchor commit below an imported commit, as stored at the
+    /// import ([`super::state_root::AnchorCommitTable`]).
     pub fn state_root_parts(&self, commit: CommitID) -> Result<StateRootParts> {
+        if !self.query_commit_existence(&commit)? {
+            return Ok(self
+                .tables
+                .anchor_commits
+                .get(&commit)?
+                .ok_or(StorageError::StateUnavailable(commit))?
+                .into_owned());
+        }
         Ok(StateRootParts {
             root_commitment: self.get_root_commitment(commit)?,
             auth_change_root: self

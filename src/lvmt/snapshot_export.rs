@@ -101,10 +101,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
         let parent_mmr_peaks = if height == 0 {
             vec![]
         } else {
-            let parent = self
-                .key_value_reader()
-                .get_ancestor_at_height(&commit, height - 1)?;
-            self.mmr_entry(parent)?.peaks
+            self.parent_mmr_peaks(commit, height)?
         };
 
         // The pass over all items.

@@ -22,16 +22,22 @@
 //!   deeper AMT's parent must be there, and every key's AMT. So a missing,
 //!   extra or stale key or AMT changes a recomputed commitment and is refused.
 //!
-//! [`ImportSession::finalize`] writes `N` as one historical commit at its height
-//! (flat key-values, AMT nodes, slot allocations rebuilt from the keys), its state
-//! root and MMR entry, and the received auth-change nodes of every anchor commit,
-//! then reopens the store so that the next commit is a child of `N`.
+//! [`ImportSession::finalize`] writes every key-value and AMT node at the height
+//! of its anchor commit, so that the commit a proof finds as the item's last
+//! writer is the one whose tree holds it. The anchor commits get their id rows,
+//! their state root parts ([`AnchorCommitTable`]) and their auth-change nodes;
+//! the root AMT and the slot allocations (rebuilt from the keys) are written at
+//! `N`, with `N`'s state root and MMR entry, and the MMR nodes the anchors' MMR
+//! proofs need ([`MmrNodeTable`]). Only `N`'s height and above are readable
+//! ([`ReadableRangeSchema`]): below it, the store holds only the items `N`
+//! needs. Then the store is reopened so that the next commit is a child of `N`.
 //!
-//! Not yet (stage 1 item 4): the import tables proofs for items anchored before
-//! `N` need (item → anchor commit, anchor commit parts and heights, MMR nodes).
 //! The session keeps the verified data in memory until `finalize`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
 use amt::AmtParams;
 use nonempty::NonEmpty;
@@ -40,7 +46,10 @@ use crate::{
     backends::{DatabaseTrait, HistoricalTableName, PendingTableName, WriteSchemaTrait},
     errors::{Result, SnapshotSyncError},
     lvmt::types::{AllocationKeyInfo, KEY_SLOT_SIZE},
-    middlewares::{confirm_ids_to_history, confirm_maps_to_history, CommitID, KeyValueStoreBulks},
+    middlewares::{
+        confirm_ids_to_history, confirm_maps_at_heights_to_history, confirm_maps_to_history,
+        CommitID, KeyValueStoreBulks, ReadableRangeSchema,
+    },
     traits::KeyValueStoreBulksTrait,
     StorageError,
 };
@@ -50,11 +59,11 @@ use super::{
     checkpoint::ROOT_LEAF_COUNT,
     crypto::{CurveGroup, Fr, G1Aff, VariableBaseMSM, G1, PE},
     example::LvmtStorage,
-    mmr::{bag_peaks, MmrEntry, MmrProof, MmrTable},
+    mmr::{bag_peaks, peak_positions, MmrEntry, MmrNodeKey, MmrNodeTable, MmrProof, MmrTable},
     snapshot_sync::{
         malformed, Applied, ChunkId, Manifest, ManifestHeader, SnapshotChunk, W0_COUNT,
     },
-    state_root::StateRootTable,
+    state_root::{AnchorCommitTable, StateRootTable},
     table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
     types::{AmtId, AuthChangeKey, AuthChangeNode, CurvePoint, CurvePointWithVersion, LvmtValue},
 };
@@ -230,9 +239,9 @@ pub struct ImportSession {
     anchor_parts_missing: Vec<u32>,
     /// Per anchor commit, the verified nodes received so far.
     anchor_trees: Vec<HashMap<AuthChangeKey, AuthChangeNode>>,
-    /// Verified items of the applied data chunks.
-    key_values: Vec<(Box<[u8]>, LvmtValue)>,
-    amt_nodes: Vec<(AmtId, CurvePointWithVersion)>,
+    /// Verified items of the applied data chunks, with their anchor indices.
+    key_values: Vec<(Box<[u8]>, LvmtValue, u32)>,
+    amt_nodes: Vec<(AmtId, CurvePointWithVersion, u32)>,
 }
 
 impl ImportSession {
@@ -410,12 +419,11 @@ impl ImportSession {
             if !self.anchored(anchor, &amt_change_hash(&amt_id, &point)) {
                 return Err(invalid("AMT not in its anchor tree"));
             }
-            amt_nodes.push((amt_id, point));
+            amt_nodes.push((amt_id, point, anchor));
         }
 
         self.amt_nodes.extend(amt_nodes);
-        self.key_values
-            .extend(flat_kv_pairs.into_iter().map(|(k, v, _)| (k, v)));
+        self.key_values.extend(flat_kv_pairs);
         Ok(())
     }
 
@@ -424,9 +432,9 @@ impl ImportSession {
         self.applied.iter().filter(|a| !**a).count()
     }
 
-    /// Writes the imported commit once every chunk has been applied (see the
-    /// module docs) and reopens `storage` on it; returns the commit id. The next
-    /// commit goes on top of it.
+    /// Writes the imported commit once every chunk has been applied, each item
+    /// at its anchor commit's height (see the module docs), and reopens
+    /// `storage` on it; returns the commit id. The next commit goes on top of it.
     pub fn finalize<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
         self,
         storage: &mut LvmtStorage<D, P>,
@@ -443,13 +451,14 @@ impl ImportSession {
             state_root_parts,
             parent_mmr_peaks,
             anchor_commits,
+            mmr_nodes,
             ..
         } = self.manifest;
         let (n, height) = (header.commit_id, header.height);
 
         // Slot allocations, rebuilt from the keys.
         let mut slots: BTreeMap<AmtId, BTreeMap<u8, Box<[u8]>>> = BTreeMap::new();
-        for (key, value) in &self.key_values {
+        for (key, value, _) in &self.key_values {
             let (amt_id, node_index, slot) = value.allocation.amt_info(key);
             slots
                 .entry(amt_id.child(node_index))
@@ -474,15 +483,10 @@ impl ImportSession {
         // Pending db first: rows nothing refers to until N is in the historical part.
         let pending_db = storage.pending_db.clone();
         let pending_write_schema = P::write_schema();
-        pending_write_schema.write::<StateRootTable>((
-            std::borrow::Cow::Owned(n),
-            Some(std::borrow::Cow::Owned(header.state_root)),
-        ));
+        pending_write_schema
+            .write::<StateRootTable>((Cow::Owned(n), Some(Cow::Owned(header.state_root))));
         let mmr_entry = MmrEntry::append(&parent_mmr_peaks, height, &header.state_root);
-        pending_write_schema.write::<MmrTable>((
-            std::borrow::Cow::Owned(n),
-            Some(std::borrow::Cow::Owned(mmr_entry)),
-        ));
+        pending_write_schema.write::<MmrTable>((Cow::Owned(n), Some(Cow::Owned(mmr_entry))));
         let auth_changes = KeyValueStoreBulks::new(pending_db.view::<AuthChangeTable>()?);
         for ((c, _, _), tree) in anchor_commits.iter().zip(self.anchor_trees) {
             auth_changes.commit(
@@ -493,28 +497,51 @@ impl ImportSession {
         }
         pending_db.commit(pending_write_schema)?;
 
-        // Historical part: N as one commit at its height.
+        // Historical part. Every item at the height of its anchor commit, which
+        // gets its id rows; the root AMT and the slot allocations (not in any
+        // auth-change tree) at N. Only N's height is readable.
         let historical_db = storage.historical_db.clone();
         let historical_write_schema = D::write_schema();
-        confirm_ids_to_history::<D>(
+        let anchor_height = |anchor: u32| anchor_commits[anchor as usize].1;
+        let mut ids: Vec<(u64, CommitID)> =
+            anchor_commits.iter().map(|(c, h, _)| (*h, *c)).collect();
+        if !ids.iter().any(|(_, c)| *c == n) {
+            ids.push((height, n));
+        }
+        for (h, c) in &ids {
+            confirm_ids_to_history::<D>(
+                historical_db.clone(),
+                *h,
+                &NonEmpty::new(*c),
+                &historical_write_schema,
+            )?;
+        }
+        let mut key_values: BTreeMap<u64, HashMap<Box<[u8]>, LvmtValue>> = BTreeMap::new();
+        for (key, value, anchor) in self.key_values {
+            key_values
+                .entry(anchor_height(anchor))
+                .or_default()
+                .insert(key, value);
+        }
+        confirm_maps_at_heights_to_history::<D, FlatKeyValue>(
             historical_db.clone(),
-            height,
-            &NonEmpty::new(n),
+            key_values,
             &historical_write_schema,
         )?;
-        let key_values: HashMap<_, _> = self.key_values.into_iter().collect();
-        confirm_maps_to_history::<D, FlatKeyValue>(
+        let mut amt_nodes: BTreeMap<u64, HashMap<AmtId, CurvePointWithVersion>> = BTreeMap::new();
+        for (amt_id, point, anchor) in self.amt_nodes {
+            amt_nodes
+                .entry(anchor_height(anchor))
+                .or_default()
+                .insert(amt_id, point);
+        }
+        amt_nodes
+            .entry(height)
+            .or_default()
+            .insert(AmtId::root(), state_root_parts.root_commitment);
+        confirm_maps_at_heights_to_history::<D, AmtNodes>(
             historical_db.clone(),
-            height,
-            NonEmpty::new(key_values),
-            &historical_write_schema,
-        )?;
-        let mut amt_nodes: HashMap<_, _> = self.amt_nodes.into_iter().collect();
-        amt_nodes.insert(AmtId::root(), state_root_parts.root_commitment);
-        confirm_maps_to_history::<D, AmtNodes>(
-            historical_db.clone(),
-            height,
-            NonEmpty::new(amt_nodes),
+            amt_nodes,
             &historical_write_schema,
         )?;
         confirm_maps_to_history::<D, SlotAllocations>(
@@ -523,6 +550,21 @@ impl ImportSession {
             NonEmpty::new(allocations),
             &historical_write_schema,
         )?;
+        for (c, _, parts) in &anchor_commits {
+            if *c != n {
+                historical_write_schema
+                    .write::<AnchorCommitTable>((Cow::Owned(*c), Some(Cow::Owned(parts.clone()))));
+            }
+        }
+        let parent_peaks = peak_positions(height).into_iter().zip(parent_mmr_peaks);
+        for ((level, index), hash) in mmr_nodes.into_iter().chain(parent_peaks) {
+            historical_write_schema.write::<MmrNodeTable>((
+                Cow::Owned(MmrNodeKey(level, index)),
+                Some(Cow::Owned(hash)),
+            ));
+        }
+        historical_write_schema
+            .write::<ReadableRangeSchema>((Cow::Owned(u64::MAX), Some(Cow::Owned(height))));
         historical_db.commit(historical_write_schema)?;
 
         // Reopen: the pending part starts as the child of N.

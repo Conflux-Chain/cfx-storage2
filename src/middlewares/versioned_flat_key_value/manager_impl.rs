@@ -296,6 +296,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                 )))
             } else {
                 // dbg!(&history_number);
+                self.as_reader().check_readable(commit, history_number)?;
                 Ok(SnapshotView::Historical(HistoricalSnapshot::Previous(
                     PreviousHistoricalSnapshot {
                         history_number,
@@ -539,6 +540,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                     },
                 )))
             } else {
+                self.check_readable(commit, history_number)?;
                 Ok(SnapshotView::Historical(HistoricalSnapshot::Previous(
                     PreviousHistoricalSnapshot {
                         history_number,

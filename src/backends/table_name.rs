@@ -5,6 +5,12 @@ pub trait TableNameTrait:
     /// This value can be used directly to configure a RocksDB instance.
     fn num_tables() -> u32;
 
+    /// Columns `0..num_budgeted_tables()` share the memory budget of the db;
+    /// the rest are small tables with a small fixed budget each.
+    fn num_budgeted_tables() -> u32 {
+        Self::num_tables()
+    }
+
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String;
 
     /// Returns the cache capacity for a given column, if it is cacheable.
@@ -55,12 +61,23 @@ pub enum HistoricalTableName {
     HistoryIndex(VersionedKVName),
     /// Root AMT leaf versions stored every few historical commits (LVMT proofs).
     RootLeafCheckpoint,
+    /// The ranges of heights whose state is readable (see
+    /// [`crate::middlewares::ReadableRangeSchema`]).
+    ReadableRange,
+    /// State root parts of the anchor commits whose state is not readable (LVMT).
+    AnchorCommit,
+    /// MMR nodes whose creating commit has no MMR entry (LVMT `hroot`).
+    MmrNode,
 }
 
 type AmtHistoryKey = HistoryIndexKey<<AmtNodes as VersionedKeyValueSchema>::Key>;
 
 impl TableNameTrait for HistoricalTableName {
     fn num_tables() -> u32 {
+        12
+    }
+
+    fn num_budgeted_tables() -> u32 {
         9
     }
 
@@ -160,6 +177,9 @@ impl From<HistoricalTableName> for u32 {
             HistoryChange(SlotAllocation) => 6,
             HistoryIndex(SlotAllocation) => 7,
             RootLeafCheckpoint => 8,
+            ReadableRange => 9,
+            AnchorCommit => 10,
+            MmrNode => 11,
         }
     }
 }
@@ -179,6 +199,9 @@ impl TryFrom<u32> for HistoricalTableName {
             6 => Ok(HistoryChange(SlotAllocation)),
             7 => Ok(HistoryIndex(SlotAllocation)),
             8 => Ok(RootLeafCheckpoint),
+            9 => Ok(ReadableRange),
+            10 => Ok(AnchorCommit),
+            11 => Ok(MmrNode),
             _ => Err(()),
         }
     }
@@ -197,6 +220,9 @@ impl From<HistoricalTableName> for &'static str {
             HistoryChange(SlotAllocation) => "slot_alloc_change_history",
             HistoryIndex(SlotAllocation) => "slot_alloc_history_index",
             RootLeafCheckpoint => "root_leaf_checkpoint",
+            ReadableRange => "readable_range",
+            AnchorCommit => "anchor_commit",
+            MmrNode => "mmr_node",
         }
     }
 }

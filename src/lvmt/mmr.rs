@@ -29,7 +29,7 @@ use ethereum_types::H256;
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        PendingTableName, TableSchema,
+        HistoricalTableName, PendingTableName, TableSchema,
     },
     errors::{DecResult, DecodeError},
     middlewares::CommitID,
@@ -92,6 +92,20 @@ pub(super) fn locate_peak(leaf_count: u64, leaf_index: u64) -> Option<(usize, u3
         position += 1;
     }
     unreachable!("leaf_index < leaf_count")
+}
+
+/// The peaks `(level, index)` of an MMR with `leaf_count` leaves, from the
+/// highest to the lowest.
+pub(super) fn peak_positions(leaf_count: u64) -> Vec<(u32, u64)> {
+    let mut start = 0u64;
+    let mut out = vec![];
+    for level in (0..u64::BITS).rev() {
+        if leaf_count & (1 << level) != 0 {
+            out.push((level, start >> level));
+            start += 1 << level;
+        }
+    }
+    out
 }
 
 /// The height of the leaf whose append creates node `(level, index)`.
@@ -163,6 +177,46 @@ impl TableSchema for MmrTable {
 
     type Key = CommitID;
     type Value = MmrEntry;
+}
+
+/// Position `(level, index)` of an MMR node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MmrNodeKey(pub u32, pub u64);
+
+impl Encode for MmrNodeKey {
+    fn encode(&self) -> Cow<[u8]> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&self.0.to_be_bytes());
+        out.extend_from_slice(&self.1.to_be_bytes());
+        Cow::Owned(out)
+    }
+}
+
+impl Decode for MmrNodeKey {
+    fn decode(input: &[u8]) -> DecResult<Cow<Self>> {
+        if input.len() != 12 {
+            return Err(DecodeError::IncorrectLength);
+        }
+        let level = u32::from_be_bytes(input[..4].try_into().unwrap());
+        let index = u64::from_be_bytes(input[4..].try_into().unwrap());
+        Ok(Cow::Owned(Self(level, index)))
+    }
+}
+
+crate::subkey_not_support!(MmrNodeKey);
+
+/// `(level, index) → hash` of the MMR nodes whose creating commit has no
+/// [`MmrTable`] entry: the commit is not stored (it was not imported), or its
+/// state is not readable. In the historical db.
+#[derive(Clone, Copy)]
+pub struct MmrNodeTable;
+
+impl TableSchema for MmrNodeTable {
+    type TableName = HistoricalTableName;
+    const NAME: HistoricalTableName = HistoricalTableName::MmrNode;
+
+    type Key = MmrNodeKey;
+    type Value = H256;
 }
 
 /// Proof that a state root is leaf `leaf_index` of an `hroot` over `leaf_count`
