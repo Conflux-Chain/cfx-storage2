@@ -978,6 +978,28 @@ mod tests {
     }
 
     #[test]
+    fn test_ancestor_at_height_includes_the_commit_itself() {
+        // 1 (root, height 0) - 2 - 4 - 5, and 1 - 3.
+        let vm = build_ancestor_cache_test_tree();
+        assert_eq!(vm.get_ancestor_commit_at_height(3, 5).unwrap(), 5);
+        assert_eq!(vm.get_ancestor_commit_at_height(2, 5).unwrap(), 4);
+        assert_eq!(vm.get_ancestor_commit_at_height(1, 5).unwrap(), 2);
+        assert_eq!(vm.get_ancestor_commit_at_height(0, 5).unwrap(), 1);
+        assert_eq!(vm.get_ancestor_commit_at_height(1, 3).unwrap(), 3);
+        // The root itself.
+        assert_eq!(vm.get_ancestor_commit_at_height(0, 1).unwrap(), 1);
+        // Above the commit.
+        assert!(matches!(
+            vm.get_ancestor_commit_at_height(4, 5),
+            Err(crate::middlewares::PendingError::InvalidAncestorHeight)
+        ));
+        assert!(matches!(
+            vm.get_ancestor_commit_at_height(1, 1),
+            Err(crate::middlewares::PendingError::InvalidAncestorHeight)
+        ));
+    }
+
+    #[test]
     fn test_ancestor_cache_safe_after_current_checked_out() {
         // Simulates the scenario where another thread checks out CurrentMap
         // between the cache copy and the tree traversal.

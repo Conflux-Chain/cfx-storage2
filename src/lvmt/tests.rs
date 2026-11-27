@@ -2398,3 +2398,57 @@ fn test_lvmt_slot_allocations_derivable_from_flat_kv() {
     clear_dir(historical_path);
     clear_dir(pending_path);
 }
+
+/// Confirming with `new_root_height` equal to the height of the given commit
+/// makes that commit the new root.
+#[test]
+fn test_lvmt_confirm_at_the_height_of_the_given_commit() {
+    let historical_db = Arc::new(WrappedInMemoryDb::<HistoricalTableName>::empty());
+    let pending_db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+    let mut db = LvmtStorage::new(historical_db, pending_db).unwrap();
+
+    let mut rng = get_rng_for_test();
+    let mut previous = HashSet::new();
+    let mut chain: Vec<CommitID> = vec![];
+    for i in 0..8u64 {
+        let id = gen_novel_commit_id(&mut rng, &mut previous);
+        let changes = vec![(u64_to_boxed_u8(i % 3), Some(u64_to_boxed_u8(i)))];
+        db.as_manager()
+            .unwrap()
+            .commit(chain.last().copied(), id, changes.into_iter(), &AMT)
+            .unwrap();
+        chain.push(id);
+    }
+    let read_all = |db: &LvmtStorage<_, _>| {
+        let reader = db.as_reader().unwrap();
+        chain
+            .iter()
+            .map(|&c| {
+                (
+                    reader.get(c, u64_to_boxed_u8(1)).unwrap(),
+                    reader.get_state_root(c).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = read_all(&db);
+
+    // The given commit is the pending root itself: nothing to move.
+    db.confirmed_pending_to_history_with_height(0, chain[0]).unwrap();
+    assert_eq!(db.as_reader().unwrap().historical_tip().unwrap(), None);
+
+    db.confirmed_pending_to_history_with_height(3, chain[3]).unwrap();
+    let reader = db.as_reader().unwrap();
+    assert!(!reader.is_newer_than_pending_root(3));
+    assert!(reader.is_newer_than_pending_root(4));
+    assert_eq!(reader.historical_tip().unwrap(), Some((chain[2], 2)));
+    drop(reader);
+
+    db.confirmed_pending_to_history_with_height_deferring_snapshot(5, chain[5])
+        .unwrap();
+    assert_eq!(
+        db.as_reader().unwrap().historical_tip().unwrap(),
+        Some((chain[4], 4))
+    );
+    assert_eq!(read_all(&db), expected);
+}

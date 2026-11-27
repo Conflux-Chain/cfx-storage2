@@ -10,6 +10,8 @@ use super::{SlabIndex, Tree};
 
 // methods to support VersionedMap::change_root()
 impl<S: PendingKeyValueSchema> Tree<S> {
+    /// The ancestor-or-self of `commit_id` at `ancestor_height`, which must be
+    /// between the height of the root and the height of `commit_id`, both included.
     pub fn get_ancestor_commit_at_height(
         &self,
         ancestor_height: u64,
@@ -21,15 +23,15 @@ impl<S: PendingKeyValueSchema> Tree<S> {
             return Err(crate::middlewares::PendingError::InvalidAncestorHeight);
         }
 
+        // The ancestor-or-self: `ancestor_height` may be the height of `commit_id`.
         let mut target_node = node;
-        while let Some(parent_slab_index) = target_node.get_parent() {
+        while target_node.get_height() > ancestor_height {
+            let parent_slab_index = target_node
+                .get_parent()
+                .ok_or(crate::middlewares::PendingError::InvalidAncestorHeight)?;
             target_node = self.get_node_by_slab_index(parent_slab_index);
-            if target_node.get_height() == ancestor_height {
-                return Ok(target_node.get_commit_id());
-            }
         }
-
-        Err(crate::middlewares::PendingError::InvalidAncestorHeight)
+        Ok(target_node.get_commit_id())
     }
 
     /// Changes the root of the pending tree to the given `commit_id`.
