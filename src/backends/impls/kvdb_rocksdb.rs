@@ -67,7 +67,24 @@ fn open_database_with_budgets<P: AsRef<Path>>(
     }
     config.memory_budget = map;
 
-    Ok(kvdb_rocksdb::Database::open(&config, path)?)
+    let error = match kvdb_rocksdb::Database::open(&config, &path) {
+        Ok(db) => return Ok(db),
+        Err(e) => e,
+    };
+    // A database made before tables were added has fewer columns: RocksDB opens
+    // a database only with all of its column families, so find their number,
+    // then add the missing columns.
+    for existing in (1..num_cols).rev() {
+        let mut fewer = config.clone();
+        fewer.columns = existing;
+        if let Ok(mut db) = kvdb_rocksdb::Database::open(&fewer, &path) {
+            for _ in existing..num_cols {
+                db.add_column()?;
+            }
+            return Ok(db);
+        }
+    }
+    Err(error.into())
 }
 
 pub struct UncachedRocksDBColumn {
@@ -380,5 +397,45 @@ impl<TN: TableNameTrait> DatabaseTrait<TN> for WrappedRocksDb<TN> {
         // self.print_cache_stats();
 
         Ok(KeyValueDB::write(&*self.inner, tx)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvdb::KeyValueDB;
+
+    use super::open_database;
+    use crate::middlewares::{clear_dir, clear_dir_then_create};
+
+    /// A database made with fewer columns opens with more: the new columns are
+    /// added, the data kept.
+    #[test]
+    fn test_open_a_database_made_with_fewer_columns() {
+        let path = "__test_open_a_database_made_with_fewer_columns";
+        clear_dir_then_create(path);
+        {
+            let db = open_database(9, path).unwrap();
+            let mut tx = db.transaction();
+            tx.put(8, b"key", b"in col 8");
+            db.write(tx).unwrap();
+        }
+        {
+            let db = open_database(12, path).unwrap();
+            assert_eq!(db.num_columns(), 12);
+            assert_eq!(
+                db.get(8, b"key").unwrap().as_deref(),
+                Some(&b"in col 8"[..])
+            );
+            let mut tx = db.transaction();
+            tx.put(11, b"key", b"in col 11");
+            db.write(tx).unwrap();
+        }
+        let db = open_database(12, path).unwrap();
+        assert_eq!(
+            db.get(11, b"key").unwrap().as_deref(),
+            Some(&b"in col 11"[..])
+        );
+        drop(db);
+        clear_dir(path);
     }
 }
