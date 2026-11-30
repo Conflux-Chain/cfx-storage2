@@ -1924,3 +1924,198 @@ fn test_lvmt_history_gc_across_an_imported_gap() {
         .query_commit_existence(&n)
         .unwrap());
 }
+
+type Reader = crate::lvmt::HistoricalReader<
+    WrappedInMemoryDb<HistoricalTableName>,
+    WrappedInMemoryDb<PendingTableName>,
+>;
+
+/// The manifest and every chunk of the snapshot of `n` for a receiver whose
+/// historical tip is `base`, through a historical reader.
+fn historical_export(
+    reader: &Reader,
+    n: CommitID,
+    base: Option<(CommitID, u64)>,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let export = reader
+        .prepare_snapshot_with_base(n, base, IMPORT_BUDGET)
+        .unwrap();
+    let manifest_bytes = export.manifest_bytes(MAX_MANIFEST).unwrap();
+    let chunks = export
+        .manifest()
+        .chunk_id_bytes()
+        .iter()
+        .map(|id| reader.load_chunk(&export, id, 2 * IMPORT_BUDGET).unwrap())
+        .collect();
+    (manifest_bytes, chunks)
+}
+
+/// A pause on the calling thread at a test hook: returns the hook, a receiver
+/// told when it is reached, and a sender that ends it (move it into the
+/// scope's closure, so that a failing check drops it and the pause ends).
+fn pause() -> (
+    impl FnOnce() + 'static,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let hook = move || {
+        reached_tx.send(()).unwrap();
+        // Also ends when the test fails and drops the sender.
+        let _ = resume_rx.recv();
+    };
+    (hook, reached_rx, resume_tx)
+}
+
+/// Through a historical reader, the exports of historical commits (below the
+/// tip and at it, full and with a base) are the store's, byte for byte; a
+/// pending commit is not found.
+#[test]
+fn test_lvmt_historical_reader_exports_as_the_store_does() {
+    let (db, _, _, main) = twins(40);
+    // main[i] is at height i + 1; the historical tip is main[34].
+    let reader = db.historical_reader();
+    for (n, base) in [
+        (main[20], None),
+        (main[30], Some((main[10], 11))),
+        (main[34], None),
+        (main[34], Some((main[20], 21))),
+    ] {
+        assert_eq!(historical_export(&reader, n, base), export_on(&db, n, base));
+    }
+    assert_eq!(
+        sync_err(reader.prepare_snapshot(main[36], IMPORT_BUDGET)),
+        SnapshotSyncError::CommitNotFound(main[36])
+    );
+}
+
+/// While a historical reader prepares an export, the store commits and
+/// confirms (its tip moves past the exported commit's), GC does nothing, and
+/// truncations and imports are refused; the export is the one prepared before,
+/// and imports. Then GC goes on.
+#[test]
+fn test_lvmt_historical_reader_prepares_while_the_store_goes_on() {
+    let (mut db, mut chain, _, main) = prefix_of_sender(40);
+    db.confirmed_pending_to_history_with_commit_id(main[35])
+        .unwrap();
+    let (n, base) = (main[30], Some((main[10], 11)));
+    let expected = export_on(&db, n, base);
+    let _pin = db.pin_export(31);
+    let reader = db.historical_reader();
+
+    let (hook, reached, resume) = pause();
+    let exported = std::thread::scope(|scope| {
+        let resume = resume;
+        let preparing = scope.spawn(|| {
+            super::super::export_reader::test_hooks::set_mid_preparation(hook);
+            historical_export(&reader, n, base)
+        });
+        reached.recv().unwrap();
+
+        let next = chain.chain(&mut db, Some(main[39]), 5);
+        db.confirmed_pending_to_history_with_commit_id(next[2])
+            .unwrap();
+        assert_eq!(
+            db.as_reader().unwrap().historical_tip().unwrap(),
+            Some((next[1], 42))
+        );
+        assert_eq!(db.gc_history(25).unwrap(), 0);
+        assert_eq!(db.history_floor().unwrap(), 0);
+        assert_eq!(
+            sync_err(db.truncate_history(20)),
+            SnapshotSyncError::ExportBeingPrepared
+        );
+        assert_eq!(
+            sync_err(db.begin_import(&expected.0, &AMT)),
+            SnapshotSyncError::ExportBeingPrepared
+        );
+
+        resume.send(()).unwrap();
+        preparing.join().unwrap()
+    });
+    assert_eq!(exported, expected);
+    assert_eq!(db.gc_history(25).unwrap(), 25);
+
+    let (mut receiver, _, _, _) = prefix_of_sender(12);
+    receiver
+        .confirmed_pending_to_history_with_commit_id(main[11])
+        .unwrap();
+    assert_eq!(import(&mut receiver, &exported.0, &exported.1), n);
+    assert_eq!(full_state(&receiver, n), full_state(&db, n));
+}
+
+/// The import steps of a store are refused while it prepares an export: an
+/// import session begun before goes on after.
+#[test]
+fn test_lvmt_import_steps_refused_while_preparing() {
+    let (sender, smain) = sender_for_import();
+    let (manifest, chunks) = export_on(&sender, smain[4], Some((smain[1], 2)));
+    let mut receiver = receiver_at_base(&smain);
+    let mut session = receiver.begin_import(&manifest, &AMT).unwrap();
+    // The receiver exports its own historical commit meanwhile.
+    let reader = receiver.historical_reader();
+
+    let (hook, reached, resume) = pause();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let preparing = scope.spawn(|| {
+            super::super::export_reader::test_hooks::set_mid_preparation(hook);
+            reader.prepare_snapshot(smain[0], IMPORT_BUDGET).unwrap()
+        });
+        reached.recv().unwrap();
+        assert_eq!(
+            sync_err(session.apply_chunk(&receiver, &chunks[0], &AMT)),
+            SnapshotSyncError::ExportBeingPrepared
+        );
+        assert_eq!(
+            sync_err(receiver.abort_import()),
+            SnapshotSyncError::ExportBeingPrepared
+        );
+        resume.send(()).unwrap();
+        preparing.join().unwrap();
+    });
+    for chunk in &chunks {
+        session.apply_chunk(&receiver, chunk, &AMT).unwrap();
+    }
+    assert_eq!(session.finalize(&mut receiver).unwrap(), smain[4]);
+}
+
+/// A truncation waits for the chunk being loaded, which is the one loaded
+/// before; after it removed the exported commit, loading fails.
+#[test]
+fn test_lvmt_truncation_waits_for_a_chunk_load() {
+    let (mut db, _, _, main) = twins(40);
+    let n = main[30];
+    let reader = db.historical_reader();
+    let export = reader.prepare_snapshot(n, IMPORT_BUDGET).unwrap();
+    let id = export.manifest().chunk_id_bytes().pop().unwrap();
+    let expected = reader.load_chunk(&export, &id, 2 * IMPORT_BUDGET).unwrap();
+
+    let (hook, reached, resume) = pause();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let loading = scope.spawn(|| {
+            super::super::export_reader::test_hooks::set_mid_load(hook);
+            reader.load_chunk(&export, &id, 2 * IMPORT_BUDGET).unwrap()
+        });
+        reached.recv().unwrap();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let db = &mut db;
+        let truncating = scope.spawn(move || {
+            let result = db.truncate_history(20);
+            done_tx.send(()).unwrap();
+            result
+        });
+        assert!(done
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+        resume.send(()).unwrap();
+        assert_eq!(loading.join().unwrap(), expected);
+        truncating.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        sync_err(reader.load_chunk(&export, &id, 2 * IMPORT_BUDGET)),
+        SnapshotSyncError::CommitNotFound(n)
+    );
+}

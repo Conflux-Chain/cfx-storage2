@@ -270,8 +270,14 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// An unfinished import is removed first. From here on, the chunks are
     /// written as they are applied; until [`ImportSession::finalize`], a stop
     /// (or [`LvmtStorage::abort_import`]) takes the store back to `L`.
+    ///
+    /// This and every other import step are refused with
+    /// [`SnapshotSyncError::ExportBeingPrepared`] while a
+    /// [`super::HistoricalReader`] prepares an export, and wait for the chunks
+    /// it loads (see [`super::export_reader`]).
     pub fn begin_import(&mut self, manifest: &[u8], pp: &AmtParams<PE>) -> Result<ImportSession> {
-        self.abort_import()?;
+        let _writing = self.export_gate.begin_exclusive()?;
+        self.abort_import_unguarded()?;
         let manifest = Manifest::from_bytes(manifest)?;
         verify_manifest(&manifest, pp)?;
         self.check_base(&manifest)?;
@@ -442,6 +448,7 @@ impl ImportSession {
         chunk: &[u8],
         pp: &AmtParams<PE>,
     ) -> Result<Applied> {
+        let _writing = storage.export_gate.begin_exclusive()?;
         let chunk = SnapshotChunk::from_bytes(chunk)?;
         let id = chunk.id();
         let position = *self
@@ -775,6 +782,7 @@ impl ImportSession {
         self,
         storage: &mut LvmtStorage<D, P>,
     ) -> Result<CommitID> {
+        let _writing = storage.export_gate.begin_exclusive()?;
         let missing = self.missing_chunks();
         if missing > 0 {
             return Err(SnapshotSyncError::Incomplete(missing).into());

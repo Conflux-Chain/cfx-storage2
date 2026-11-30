@@ -9,6 +9,7 @@ pub mod example;
 #[cfg(not(fuzzing))]
 mod example;
 
+mod export_reader;
 mod gc;
 mod mmr;
 mod proof;
@@ -26,6 +27,7 @@ pub mod types;
 
 pub use checkpoint::ProofConfig;
 pub use example::{LvmtStorage, PendingCleanup, PendingSnapshot};
+pub use export_reader::HistoricalReader;
 pub use gc::ExportPin;
 pub use mmr::{MmrProof, EMPTY_HROOT};
 pub use proof::{

@@ -82,11 +82,18 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// floor applied. Nothing happens if it is not above the current one.
     ///
     /// Costs time linear in the changes below `floor` since the last
-    /// collection. Refused while an import is written.
+    /// collection. Refused while an import is written. Does nothing (returns
+    /// the current floor) while a [`super::HistoricalReader`] prepares an
+    /// export.
     pub fn gc_history(&mut self, floor: u64) -> Result<u64> {
         if self.import_marker()?.is_some() {
             return Err(StorageError::HistoryGc("an import is being written"));
         }
+        // Not while a historical reader prepares an export (see
+        // `super::export_reader`): it reads below its height.
+        let Some(_collecting) = self.export_gate.begin_gc() else {
+            return self.history_floor();
+        };
         let Some((_, tip_height)) = self.as_reader()?.historical_tip()? else {
             return Ok(0);
         };

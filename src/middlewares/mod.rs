@@ -18,7 +18,7 @@ pub use commit_id_schema::{
 pub use key_value_store_bulks::{ChangeKey, KeyValueStoreBulks};
 pub use versioned_flat_key_value::{
     confirm_ids_to_history, confirm_maps_at_heights_to_history, confirm_maps_to_history,
-    gc_history_below, primitives_clear_pending_schema, primitives_gc_until_height,
+    gc_history_below, historical_tip, primitives_clear_pending_schema, primitives_gc_until_height,
     primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, table_schema,
     truncate_history_from, truncate_ids_from, BitmapValidationError, BootstrapError,

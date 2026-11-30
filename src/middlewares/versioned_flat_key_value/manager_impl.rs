@@ -520,7 +520,11 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         commit: &CommitID,
         checkout_current: bool,
     ) -> Result<SnapshotView<'s, 'db, T, P>> {
-        if self.pending_part.contains_commit_id(commit) {
+        if let Some(pending_part) = self
+            .pending_part
+            .shared()
+            .filter(|map| map.contains_commit_id(commit))
+        {
             let latest_history: Option<LatestHistoricalSnapshot<'_, T>> =
                 if let Some(history_commit) = self.pending_part.get_parent_of_root() {
                     Some(LatestHistoricalSnapshot {
@@ -533,21 +537,20 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
                 };
 
             if checkout_current {
-                self.pending_part.checkout_current(*commit)?;
+                pending_part.checkout_current(*commit)?;
             }
 
             Ok(SnapshotView::Pending(PendingSnapshot {
                 pending: PendingUpdates {
                     commit_id: *commit,
-                    inner: &*self.pending_part,
+                    inner: pending_part,
                 },
                 latest: latest_history,
             }))
         } else {
             let history_number = self.get_history_number_by_commit_id(*commit)?;
-            let latest_history_commit = self.pending_part.get_parent_of_root().expect("The parent of pending root should exists when there is at least one commit in the historical part.");
 
-            if commit == &latest_history_commit {
+            if self.pending_part.is_latest(commit) {
                 Ok(SnapshotView::Historical(HistoricalSnapshot::Latest(
                     LatestHistoricalSnapshot {
                         history_number,
@@ -574,9 +577,10 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         commit_id: &CommitID,
         key: &T::Key,
     ) -> Result<IsCompleted> {
-        let pending_res = self
-            .pending_part
-            .iter_historical_changes(&mut accept, commit_id, key);
+        let pending_res = match self.pending_part.shared() {
+            Some(map) => map.iter_historical_changes(&mut accept, commit_id, key),
+            None => Err(PendingError::CommitIDNotFound(format!("{:?}", commit_id))),
+        };
         match pending_res {
             Ok(false) => Ok(false),
             Ok(true) => {
@@ -595,7 +599,10 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 
     pub fn get_versioned_key(&self, commit: &CommitID, key: &T::Key) -> Result<Option<T::Value>> {
-        let pending_res = self.pending_part.get_versioned_key(commit, key);
+        let pending_res = match self.pending_part.shared() {
+            Some(map) => map.get_versioned_key(commit, key),
+            None => Err(PendingError::CommitIDNotFound(format!("{:?}", commit))),
+        };
         let history_commit = match pending_res {
             Ok(Some(value)) => {
                 return Ok(value.into_option());
@@ -617,9 +624,8 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         };
 
         let history_number = self.get_history_number_by_commit_id(history_commit)?;
-        let latest_history_commit = self.pending_part.get_parent_of_root().expect("The parent of pending root should exists when there is at least one commit in the historical part.");
-
-        self.get_historical_part(history_number, key, latest_history_commit == history_commit)
+        let is_latest = self.pending_part.is_latest(&history_commit);
+        self.get_historical_part(history_number, key, is_latest)
     }
 }
 

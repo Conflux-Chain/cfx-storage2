@@ -96,6 +96,11 @@ pub enum SnapshotSyncError {
     /// was aborted, or the store was reopened).
     #[error("the store is not writing this import")]
     ImportNotInProgress,
+    /// A truncation or an import step was refused: a snapshot export is being
+    /// prepared through a [`crate::HistoricalReader`]. Retry once it is
+    /// done.
+    #[error("a snapshot export is being prepared")]
+    ExportBeingPrepared,
 }
 
 impl From<DecodeError> for StorageError {

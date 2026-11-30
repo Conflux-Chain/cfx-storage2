@@ -43,7 +43,12 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// of the removed commits in the pending db. A stop in between leaves rows
     /// that nothing refers to; on the next open the pending part no longer
     /// matches the historical tip and is rebuilt empty.
+    ///
+    /// Refused with [`crate::SnapshotSyncError::ExportBeingPrepared`] while a
+    /// [`super::HistoricalReader`] prepares an export; waits for the chunks it
+    /// loads (see [`super::export_reader`]).
     pub fn truncate_history(&mut self, height: u64) -> Result<()> {
+        let _writing = self.export_gate.begin_exclusive()?;
         {
             let reader = self.as_reader()?;
             let (tip, tip_height) = reader
@@ -65,7 +70,14 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// Removes the unfinished import being written, if any (see
     /// [`super::snapshot_import`]): the store goes back to the import's base,
     /// or to empty. Returns whether there was one. Run when the store is opened.
+    /// Kept apart from a [`super::HistoricalReader`] as a truncation is.
     pub fn abort_import(&mut self) -> Result<bool> {
+        let _writing = self.export_gate.begin_exclusive()?;
+        self.abort_import_unguarded()
+    }
+
+    /// [`Self::abort_import`], for a caller already kept apart from the readers.
+    pub(super) fn abort_import_unguarded(&mut self) -> Result<bool> {
         let Some(marker) = self.import_marker()? else {
             return Ok(false);
         };
@@ -162,9 +174,11 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         pending_db.commit(write_schema)?;
         let proof_config = self.proof_config();
         let export_pins = self.export_pins.clone();
+        let export_gate = self.export_gate.clone();
         *self = LvmtStorage::from_bootstrap(self.historical_db.clone(), pending_db)?;
         self.set_proof_config(proof_config);
         self.export_pins = export_pins;
+        self.export_gate = export_gate;
         Ok(())
     }
 }

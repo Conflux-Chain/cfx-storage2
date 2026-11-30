@@ -114,12 +114,84 @@ pub struct VersionedStoreReader<
     T: VersionedKeyValueSchema,
     P: DatabaseTrait<PendingTableName>,
 > {
-    pending_part: &'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
+    pending_part: PendingPartRef<'cache, T, P>,
     history_index_table: TableReader<'db, HistoryIndicesTable<T>>,
     commit_id_table: TableReader<'db, CommitIDSchema>,
     history_number_table: TableReader<'db, HistoryNumberSchema>,
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
     readable_range_table: TableReader<'db, ReadableRangeSchema>,
+}
+
+/// The pending part a [`VersionedStoreReader`] reads: the store's, or none, for
+/// a reader of historical commits that holds no borrow of the store (see
+/// [`VersionedStoreReader::without_pending_part`]). Without one, no commit is
+/// pending, the historical tip is the one given, and every historical read
+/// takes the lookup of a previous version, which is right at any historical
+/// commit, also while the tip moves up.
+enum PendingPartRef<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+    Shared(&'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>),
+    Without { tip: Option<(CommitID, u64)> },
+}
+
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> Clone
+    for PendingPartRef<'_, T, P>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> Copy
+    for PendingPartRef<'_, T, P>
+{
+}
+
+impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+    PendingPartRef<'cache, T, P>
+{
+    fn shared(&self) -> Option<&'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>> {
+        match self {
+            PendingPartRef::Shared(map) => Some(map),
+            PendingPartRef::Without { .. } => None,
+        }
+    }
+
+    fn contains_commit_id(&self, commit: &CommitID) -> bool {
+        self.shared()
+            .is_some_and(|map| map.contains_commit_id(commit))
+    }
+
+    fn get_height_of_commit(&self, commit: &CommitID) -> Option<u64> {
+        self.shared()?.get_height_of_commit(commit)
+    }
+
+    /// The historical tip.
+    fn get_parent_of_root(&self) -> Option<CommitID> {
+        match self {
+            PendingPartRef::Shared(map) => map.get_parent_of_root(),
+            PendingPartRef::Without { tip } => tip.map(|(commit, _)| commit),
+        }
+    }
+
+    /// Whether `commit` is the tip of a store's pending part, so that reads at
+    /// it may take a key's latest record directly.
+    fn is_latest(&self, commit: &CommitID) -> bool {
+        matches!(self, PendingPartRef::Shared(map) if map.get_parent_of_root() == Some(*commit))
+    }
+
+    fn get_height_of_root(&self) -> u64 {
+        match self {
+            PendingPartRef::Shared(map) => map.get_height_of_root(),
+            PendingPartRef::Without { tip } => tip.map_or(0, |(_, height)| height + 1),
+        }
+    }
+
+    fn checkout_current(&self, commit: CommitID) -> pending_part::pending_schema::Result<()> {
+        match self.shared() {
+            Some(map) => map.checkout_current(commit),
+            None => Err(PendingError::CommitIDNotFound(format!("{:?}", commit))),
+        }
+    }
 }
 
 impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
@@ -155,7 +227,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
     /// A read-only view sharing this store's pending part and tables.
     pub fn as_reader(&self) -> VersionedStoreReader<'_, 'db, T, P> {
         VersionedStoreReader {
-            pending_part: &*self.pending_part,
+            pending_part: PendingPartRef::Shared(&*self.pending_part),
             history_index_table: self.history_index_table.clone(),
             commit_id_table: self.commit_id_table.clone(),
             history_number_table: self.history_number_table.clone(),
@@ -330,10 +402,14 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         commit: &CommitID,
         filter: impl Fn(&T::Key) -> bool,
     ) -> Result<Option<HashMap<T::Key, Option<T::Value>>>> {
-        if !self.pending_part.contains_commit_id(commit) {
+        let Some(pending_part) = self
+            .pending_part
+            .shared()
+            .filter(|map| map.contains_commit_id(commit))
+        else {
             return Ok(None);
-        }
-        let changes = self.pending_part.get_path_changes(commit, filter)?;
+        };
+        let changes = pending_part.get_path_changes(commit, filter)?;
         Ok(Some(
             changes
                 .into_iter()
@@ -367,10 +443,10 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     /// The ancestor-or-self of `commit` at `height`. `commit` must be known and
     /// `height` no greater than its height.
     pub fn get_ancestor_at_height(&self, commit: &CommitID, height: u64) -> Result<CommitID> {
-        if self.pending_part.contains_commit_id(commit) && height >= self.get_height_of_root() {
-            return Ok(self
-                .pending_part
-                .get_ancestor_commit_at_height(height, *commit)?);
+        if let Some(pending_part) = self.pending_part.shared() {
+            if pending_part.contains_commit_id(commit) && height >= self.get_height_of_root() {
+                return Ok(pending_part.get_ancestor_commit_at_height(height, *commit)?);
+            }
         }
         let own = self
             .get_commit_height(commit)?
@@ -444,7 +520,7 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         commit: &CommitID,
         history_number: HistoryNumber,
     ) -> Result<()> {
-        if self.pending_part.get_parent_of_root() == Some(*commit)
+        if self.pending_part.is_latest(commit)
             || readable_range_containing(
                 &*self.readable_range_table,
                 history_number_to_height(history_number),
@@ -476,12 +552,30 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         let readable_range_table = db.view::<ReadableRangeSchema>()?;
 
         Ok(VersionedStoreReader {
-            pending_part,
+            pending_part: PendingPartRef::Shared(pending_part),
             history_index_table,
             commit_id_table,
             history_number_table,
             change_history_table,
             readable_range_table,
+        })
+    }
+
+    /// A reader of the historical part alone, holding no borrow of a pending
+    /// part: no commit is pending, the historical tip is `tip` (see
+    /// [`historical_tip`]), and reads at a historical commit do not depend on
+    /// it, so commits and confirmations may go on while the reader is used.
+    pub fn without_pending_part<D: DatabaseTrait<HistoricalTableName>>(
+        db: Arc<D>,
+        tip: Option<(CommitID, u64)>,
+    ) -> Result<Self> {
+        Ok(VersionedStoreReader {
+            pending_part: PendingPartRef::Without { tip },
+            history_index_table: db.view::<HistoryIndicesTable<T>>()?,
+            commit_id_table: db.view::<CommitIDSchema>()?,
+            history_number_table: db.view::<HistoryNumberSchema>()?,
+            change_history_table: KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?),
+            readable_range_table: db.view::<ReadableRangeSchema>()?,
         })
     }
 
@@ -496,7 +590,7 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
             self.check_readable(commit, history_number)?;
         }
         get_last_modified(
-            &*self.pending_part,
+            self.pending_part,
             &self.commit_id_table,
             &self.history_number_table,
             &self.history_index_table,
@@ -676,6 +770,16 @@ fn get_versioned_key_previous_with_version<'db, T: VersionedKeyValueSchema>(
     }
 }
 
+/// The latest historical commit and its height, read from the historical db:
+/// the parent of the pending root, which the pending part also knows.
+pub fn historical_tip<D: DatabaseTrait<HistoricalTableName>>(
+    db: &Arc<D>,
+) -> Result<Option<(CommitID, u64)>> {
+    let table = db.view::<HistoryNumberSchema>()?;
+    let last = table.iter_rev_from_end()?.next().transpose()?;
+    Ok(last.map(|(n, c)| (c.into_owned(), history_number_to_height(n.into_owned()))))
+}
+
 /// Returns the commit at which `key` was last modified as of `commit`, i.e. the
 /// closest ancestor-or-self of `commit` that wrote `key`, together with the value
 /// written there (`None` if that write deleted the key).
@@ -684,7 +788,7 @@ fn get_versioned_key_previous_with_version<'db, T: VersionedKeyValueSchema>(
 /// `Err(CommitIDNotFound)` if `commit` is unknown.
 #[allow(clippy::too_many_arguments)]
 fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
-    pending_part: &VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
+    pending_part: PendingPartRef<'_, T, P>,
     commit_id_table: &TableReader<'db, CommitIDSchema>,
     history_number_table: &TableReader<'db, HistoryNumberSchema>,
     history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
@@ -699,10 +803,11 @@ fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTa
         }
     };
 
-    let (history_number, is_latest) = if pending_part.contains_commit_id(commit) {
-        if let Some((modified_at, value)) =
-            pending_part.get_versioned_key_with_commit(commit, key)?
-        {
+    let (history_number, is_latest) = if let Some(map) = pending_part
+        .shared()
+        .filter(|map| map.contains_commit_id(commit))
+    {
+        if let Some((modified_at, value)) = map.get_versioned_key_with_commit(commit, key)? {
             return Ok(Some((modified_at, value.into_option())));
         }
         // Not modified in the pending part: fall back to the latest historical version.
@@ -712,8 +817,7 @@ fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTa
         }
     } else {
         let history_number = history_number_of(commit)?;
-        let is_latest = pending_part.get_parent_of_root() == Some(*commit);
-        (history_number, is_latest)
+        (history_number, pending_part.is_latest(commit))
     };
 
     let found = if is_latest {

@@ -161,6 +161,8 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
         } else {
             self.plan_all_items(commit, &mut w0_bytes, &mut items_by_commit)?;
         }
+        #[cfg(test)]
+        super::export_reader::test_hooks::mid_preparation();
 
         // Anchor commits, by height.
         let mut anchors = items_by_commit
