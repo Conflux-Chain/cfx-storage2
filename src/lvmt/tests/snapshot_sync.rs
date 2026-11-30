@@ -2119,3 +2119,46 @@ fn test_lvmt_truncation_waits_for_a_chunk_load() {
         SnapshotSyncError::CommitNotFound(n)
     );
 }
+
+/// The process-wide pauses of the `test-hooks` feature: a truncation made
+/// while a preparation pauses is refused, one made while a load pauses waits.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_lvmt_export_pauses() {
+    use std::time::{Duration, Instant};
+
+    use crate::lvmt::export_pauses;
+
+    let (mut db, _, _, main) = twins(40);
+    let n = main[30];
+    let reader = db.historical_reader();
+    let export = reader.prepare_snapshot(n, IMPORT_BUDGET).unwrap();
+    let id = export.manifest().chunk_id_bytes().pop().unwrap();
+
+    export_pauses::set_preparation_pause(Duration::from_millis(500));
+    std::thread::scope(|scope| {
+        let preparing = scope.spawn(|| reader.prepare_snapshot(n, IMPORT_BUDGET).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // At the historical tip (height 35): removes nothing but the pending part.
+            match db.truncate_history(35) {
+                Err(StorageError::SnapshotSync(SnapshotSyncError::ExportBeingPrepared)) => break,
+                Ok(()) if Instant::now() < deadline => {}
+                other => panic!("no refusal before the deadline: {other:?}"),
+            }
+        }
+        preparing.join().unwrap();
+    });
+    export_pauses::set_preparation_pause(Duration::ZERO);
+
+    export_pauses::set_load_pause(Duration::from_millis(500));
+    std::thread::scope(|scope| {
+        let loading = scope.spawn(|| reader.load_chunk(&export, &id, 2 * IMPORT_BUDGET).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        db.truncate_history(20).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        loading.join().unwrap();
+    });
+    export_pauses::set_load_pause(Duration::ZERO);
+}

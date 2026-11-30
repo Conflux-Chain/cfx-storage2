@@ -23,6 +23,9 @@ pub mod types;
 mod utils;
 
 pub use errors::{Result, SnapshotSyncError, StorageError};
+/// See the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+pub use lvmt::export_pauses;
 pub use lvmt::{
     compute_state_root,
     types::{AuthChangeKey, AuthChangeNode, CurvePointWithVersion},

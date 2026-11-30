@@ -51,6 +51,49 @@ use super::{
     storage::{LvmtStoreReader, ProofTables},
 };
 
+/// Pauses for the host's integration tests, with the `test-hooks` feature (off
+/// by default): set once for the whole process, every preparation through a
+/// [`HistoricalReader`], or every chunk load, sleeps that long once it is kept
+/// apart from the writers, before reading. So a truncation or an import step
+/// made meanwhile meets it: refused with
+/// [`SnapshotSyncError::ExportBeingPrepared`] during a preparation, waiting for
+/// a load.
+#[cfg(feature = "test-hooks")]
+pub mod pauses {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+
+    static PREPARATION_MS: AtomicU64 = AtomicU64::new(0);
+    static LOAD_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Every later preparation pauses `pause` (zero: none).
+    pub fn set_preparation_pause(pause: Duration) {
+        PREPARATION_MS.store(pause.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Every later chunk load pauses `pause` (zero: none).
+    pub fn set_load_pause(pause: Duration) {
+        LOAD_MS.store(pause.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn sleep(ms: &AtomicU64) {
+        let ms = ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
+    pub(super) fn in_preparation() {
+        sleep(&PREPARATION_MS);
+    }
+
+    pub(super) fn in_load() {
+        sleep(&LOAD_MS);
+    }
+}
+
 /// Pauses for tests, set on a thread and run once there: in the middle of a
 /// preparation (after the pass over the items), and in a chunk load (once it
 /// is kept apart from the writers).
@@ -261,6 +304,8 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>
         max_chunk_bytes: usize,
     ) -> Result<SnapshotExport> {
         let _preparing = self.gate.begin_preparing();
+        #[cfg(feature = "test-hooks")]
+        pauses::in_preparation();
         self.reader()?
             .prepare_snapshot_with_base(commit, base, max_chunk_bytes)
     }
@@ -274,6 +319,8 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
         let _loading = self.gate.begin_loading();
+        #[cfg(feature = "test-hooks")]
+        pauses::in_load();
         #[cfg(test)]
         test_hooks::mid_load();
         export.load_chunk(&self.reader()?, chunk_id, max_bytes)

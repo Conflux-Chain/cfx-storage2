@@ -66,6 +66,10 @@ parallel-crypto = ["ark-poly/parallel", "ark-ec/parallel", "amt/parallel"]
 
 fuzzing = ["dep:rand_chacha", "dep:once_cell", "dep:env_logger"]
 
+# Process-wide pauses in snapshot preparations and chunk loads, for the host's
+# integration tests (see `lvmt::export_reader::pauses`). Off by default.
+test-hooks = []
+
 [profile.dev.package."*"]
 opt-level = 1
 

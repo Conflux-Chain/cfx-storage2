@@ -28,6 +28,8 @@ pub mod types;
 pub use checkpoint::ProofConfig;
 pub use example::{LvmtStorage, PendingCleanup, PendingSnapshot};
 pub use export_reader::HistoricalReader;
+#[cfg(feature = "test-hooks")]
+pub use export_reader::pauses as export_pauses;
 pub use gc::ExportPin;
 pub use mmr::{MmrProof, EMPTY_HROOT};
 pub use proof::{
