@@ -99,6 +99,63 @@ pub struct CachedRocksDBColumn<T: TableSchema> {
     inner: Arc<kvdb_rocksdb::Database>,
     cache: Arc<Mutex<TableCache<T>>>,
     metrics: Arc<CacheMetrics>,
+    epoch: Arc<Mutex<WriteEpoch>>,
+}
+
+/// The batches written to one database: started and finished. A read that
+/// misses a cache fills it only if no batch was being written when it started
+/// and none started or finished before the fill, so that a value read before a
+/// batch is never cached after it. The check and the fill are done under the
+/// column's cache lock, the one a batch takes to update that cache (after
+/// writing the database, and before counting itself finished).
+#[derive(Default)]
+pub struct WriteEpoch {
+    started: u64,
+    finished: u64,
+}
+
+impl WriteEpoch {
+    /// The number of batches, if none is being written.
+    fn quiet(&self) -> Option<u64> {
+        (self.started == self.finished).then_some(self.started)
+    }
+}
+
+/// Counts a batch as finished when dropped, also when the write fails.
+struct BatchInProgress<'a>(&'a Mutex<WriteEpoch>);
+
+impl<'a> BatchInProgress<'a> {
+    fn start(epoch: &'a Mutex<WriteEpoch>) -> Self {
+        epoch.lock().started += 1;
+        Self(epoch)
+    }
+}
+
+impl Drop for BatchInProgress<'_> {
+    fn drop(&mut self) {
+        self.0.lock().finished += 1;
+    }
+}
+
+/// A pause between the database read of a cache miss and the cache fill, for
+/// tests: the hook set on a thread runs once, at its next miss.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_MISS_READ: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(crate) fn set_after_miss_read(hook: impl FnOnce() + 'static) {
+        AFTER_MISS_READ.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn after_miss_read() {
+        if let Some(hook) = AFTER_MISS_READ.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
 }
 
 impl<T: TableSchema> TableRead<T> for UncachedRocksDBColumn {
@@ -157,13 +214,14 @@ impl<T: TableSchema> TableRead<T> for UncachedRocksDBColumn {
 impl<T: TableSchema> TableRead<T> for CachedRocksDBColumn<T> {
     fn get(&self, key: &T::Key) -> Result<Option<Cow<T::Value>>> {
         // 1. get from cache
-        {
+        let epoch_at_miss = {
             let mut cache = self.cache.lock();
             if let Some(cached_result) = cache.get(key) {
                 self.metrics.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(cached_result.as_ref().map(|v| Cow::Owned((**v).to_owned())));
             }
-        } // unlock
+            self.epoch.lock().quiet()
+        }; // unlock
 
         // 2. cache miss, get from db
         self.metrics.misses.fetch_add(1, Ordering::Relaxed);
@@ -174,10 +232,12 @@ impl<T: TableSchema> TableRead<T> for CachedRocksDBColumn<T> {
             }
             None => None,
         };
+        #[cfg(test)]
+        test_hooks::after_miss_read();
 
-        // 3. write db result to cache
-        {
-            let mut cache = self.cache.lock();
+        // 3. write db result to cache, unless a batch overlapped the read
+        let mut cache = self.cache.lock();
+        if epoch_at_miss.is_some() && self.epoch.lock().quiet() == epoch_at_miss {
             let evicted_item = cache.put(
                 Box::new(key.clone()),
                 db_result.as_ref().map(|v| Box::new(v.clone())),
@@ -186,7 +246,8 @@ impl<T: TableSchema> TableRead<T> for CachedRocksDBColumn<T> {
                 self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
             }
             self.metrics.puts.fetch_add(1, Ordering::Relaxed);
-        } // unlock
+        }
+        drop(cache);
 
         // 4. return db result
         Ok(db_result.map(Cow::Owned))
@@ -247,6 +308,7 @@ pub struct WrappedRocksDb<TN: TableNameTrait> {
     caches: Mutex<HashMap<u32, Arc<dyn Any + Send + Sync>>>,
     // metrics for each cache
     metrics: Mutex<HashMap<u32, Arc<CacheMetrics>>>,
+    epoch: Arc<Mutex<WriteEpoch>>,
 }
 
 impl<TN: TableNameTrait> WrappedRocksDb<TN> {
@@ -258,6 +320,7 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
             _phantom: PhantomData,
             caches: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
+            epoch: Default::default(),
         })
     }
 
@@ -355,6 +418,7 @@ impl<TN: TableNameTrait> DatabaseTrait<TN> for WrappedRocksDb<TN> {
                 inner: self.inner.clone(),
                 cache: cache_typed,
                 metrics: metrics.clone(),
+                epoch: self.epoch.clone(),
             }))
         } else {
             Ok(Arc::new(UncachedRocksDBColumn {
@@ -369,21 +433,10 @@ impl<TN: TableNameTrait> DatabaseTrait<TN> for WrappedRocksDb<TN> {
     }
 
     fn commit(&self, changes: Self::WriteSchema) -> Result<()> {
-        // self.print_cache_stats();
-
-        let caches_map = self.caches.lock();
-        let metrics_map = self.metrics.lock();
+        let ops = changes.drain();
         let mut tx = kvdb::DBTransaction::new();
-
-        for op in changes.drain() {
+        for op in &ops {
             let col_id = op.col_id().into();
-            if let Some(cache_any) = caches_map.get(&col_id) {
-                let metrics = metrics_map
-                    .get(&col_id)
-                    .expect("Metrics should exist if cache exists");
-                TN::apply_cache_update_policy(col_id, op.as_ref(), cache_any, metrics);
-            }
-
             if let Some(v) = op.raw_value() {
                 tx.put_vec(col_id, op.raw_key(), v.to_vec());
             } else {
@@ -391,12 +444,21 @@ impl<TN: TableNameTrait> DatabaseTrait<TN> for WrappedRocksDb<TN> {
             }
         }
 
-        drop(caches_map);
-        drop(metrics_map);
-
-        // self.print_cache_stats();
-
-        Ok(KeyValueDB::write(&*self.inner, tx)?)
+        // The caches change after the database, both inside the batch.
+        let _batch = BatchInProgress::start(&self.epoch);
+        KeyValueDB::write(&*self.inner, tx)?;
+        let caches_map = self.caches.lock();
+        let metrics_map = self.metrics.lock();
+        for op in &ops {
+            let col_id = op.col_id().into();
+            if let Some(cache_any) = caches_map.get(&col_id) {
+                let metrics = metrics_map
+                    .get(&col_id)
+                    .expect("Metrics should exist if cache exists");
+                TN::apply_cache_update_policy(col_id, op.as_ref(), cache_any, metrics);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -436,6 +498,48 @@ mod tests {
             Some(&b"in col 11"[..])
         );
         drop(db);
+        clear_dir(path);
+    }
+
+    use std::{borrow::Cow, sync::atomic::Ordering, sync::Arc};
+
+    use super::{test_hooks, WrappedRocksDb};
+    use crate::{
+        backends::{DatabaseTrait, HistoricalTableName, WriteSchemaTrait},
+        middlewares::{CommitID, CommitIDSchema},
+    };
+
+    fn write_number(db: &WrappedRocksDb<HistoricalTableName>, id: CommitID, n: u64) {
+        let write_schema = WrappedRocksDb::<HistoricalTableName>::write_schema();
+        write_schema.write::<CommitIDSchema>((Cow::Owned(id), Some(Cow::Owned(n))));
+        db.commit(write_schema).unwrap();
+    }
+
+    /// A read that misses the cache, reads the database, and has a batch
+    /// written before it fills the cache: the value it read is not cached, so
+    /// the next read sees the batch. Without a quiet miss, a later one fills.
+    #[test]
+    fn test_a_read_overlapping_a_batch_does_not_cache_its_value() {
+        let path = "__test_a_read_overlapping_a_batch_does_not_cache_its_value";
+        clear_dir_then_create(path);
+        {
+            let db = Arc::new(WrappedRocksDb::<HistoricalTableName>::open(path).unwrap());
+            let table = db.view::<CommitIDSchema>().unwrap();
+            let id = CommitID::repeat_byte(1);
+            let get = || table.get(&id).unwrap().map(|n| n.into_owned());
+            write_number(&db, id, 1);
+
+            let writer = db.clone();
+            test_hooks::set_after_miss_read(move || write_number(&writer, id, 2));
+            assert_eq!(get(), Some(1));
+            assert_eq!(get(), Some(2));
+
+            // The second read missed without overlap and filled: now a hit.
+            let metrics = db.metrics.lock()[&HistoricalTableName::CommitID.into()].clone();
+            let hits = metrics.hits.load(Ordering::Relaxed);
+            assert_eq!(get(), Some(2));
+            assert_eq!(metrics.hits.load(Ordering::Relaxed), hits + 1);
+        }
         clear_dir(path);
     }
 }
