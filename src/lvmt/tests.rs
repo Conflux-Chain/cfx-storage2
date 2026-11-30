@@ -29,6 +29,8 @@ use super::{compute_state_root, crypto::PE, example::LvmtStorage, storage::LvmtS
 pub const TEST_LEVEL: usize = 16;
 
 #[cfg(test)]
+mod bench_export_alongside_commits;
+#[cfg(test)]
 mod bench_migration;
 #[cfg(test)]
 mod bench_migration_keys;
