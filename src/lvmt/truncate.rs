@@ -175,7 +175,11 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         let proof_config = self.proof_config();
         let export_pins = self.export_pins.clone();
         let export_gate = self.export_gate.clone();
-        *self = LvmtStorage::from_bootstrap(self.historical_db.clone(), pending_db)?;
+        *self = LvmtStorage::from_bootstrap(
+            self.historical_db.clone(),
+            pending_db,
+            super::example::ClearPending::Reopen,
+        )?;
         self.set_proof_config(proof_config);
         self.export_pins = export_pins;
         self.export_gate = export_gate;

@@ -2162,3 +2162,38 @@ fn test_lvmt_export_pauses() {
     });
     export_pauses::set_load_pause(Duration::ZERO);
 }
+
+/// Reopening the store after an import (or a truncation) logs one INFO line;
+/// clearing the pending db after a failed recovery logs a WARN per schema.
+#[test]
+fn test_lvmt_pending_reset_log_levels() {
+    super::thread_log::start();
+    let (sender, main) = sender_for_import();
+    let (manifest, chunks) = export(&sender, main[0]);
+    let mut receiver = new_db();
+    import(&mut receiver, &manifest, &chunks);
+    // At the tip: removes nothing but the pending part.
+    let (_, tip_height) = receiver
+        .as_reader()
+        .unwrap()
+        .historical_tip()
+        .unwrap()
+        .unwrap();
+    receiver.truncate_history(tip_height).unwrap();
+    assert_eq!(
+        super::thread_log::levels_of("Reopening the store on its historical tip"),
+        vec![log::Level::Info; 2]
+    );
+    assert!(super::thread_log::levels_of("Clearing all pending data").is_empty());
+
+    Db::from_bootstrap(
+        receiver.historical_db.clone(),
+        receiver.pending_db.clone(),
+        super::super::example::ClearPending::AfterFailedRecovery,
+    )
+    .unwrap();
+    assert_eq!(
+        super::thread_log::levels_of("Clearing all pending data"),
+        vec![log::Level::Warn; 3]
+    );
+}

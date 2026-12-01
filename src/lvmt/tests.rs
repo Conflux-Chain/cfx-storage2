@@ -423,7 +423,12 @@ fn test_lvmt_recovery_historical_ahead<
             );
 
             // Since regular recovery failed, we perform a bootstrap recovery.
-            LvmtStorage::from_bootstrap(historical_db.clone(), pending_db.clone()).unwrap()
+            LvmtStorage::from_bootstrap(
+                historical_db.clone(),
+                pending_db.clone(),
+                super::example::ClearPending::AfterFailedRecovery,
+            )
+            .unwrap()
         }
 
         ConstructionMethod::Unified => db_res.unwrap(),
@@ -482,7 +487,70 @@ fn test_lvmt_store_inmemory() {
 }
 
 fn setup_logger() {
-    let _ = env_logger::try_init();
+    thread_log::init();
+}
+
+/// The test process's logger: `env_logger` (as `RUST_LOG` says), which also
+/// keeps every record with the thread that logged it, so that a test can check
+/// its own records (tests run in parallel, each on its own thread).
+pub(crate) mod thread_log {
+    use std::{
+        sync::{Mutex, Once},
+        thread::ThreadId,
+    };
+
+    static RECORDS: Mutex<Vec<(ThreadId, log::Level, String)>> = Mutex::new(vec![]);
+
+    struct Capture(env_logger::Logger);
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            RECORDS.lock().unwrap().push((
+                std::thread::current().id(),
+                record.level(),
+                record.args().to_string(),
+            ));
+            if self.0.enabled(record.metadata()) {
+                self.0.log(record);
+            }
+        }
+
+        fn flush(&self) {
+            self.0.flush();
+        }
+    }
+
+    pub(crate) fn init() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let logger = env_logger::Builder::from_default_env().build();
+            log::set_boxed_logger(Box::new(Capture(logger))).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    /// Sets the logger up, and forgets this thread's records so far.
+    pub(crate) fn start() {
+        init();
+        let me = std::thread::current().id();
+        RECORDS.lock().unwrap().retain(|(t, _, _)| *t != me);
+    }
+
+    /// This thread's records containing `text`, with their levels.
+    pub(crate) fn levels_of(text: &str) -> Vec<log::Level> {
+        let me = std::thread::current().id();
+        RECORDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, m)| *t == me && m.contains(text))
+            .map(|(_, level, _)| *level)
+            .collect()
+    }
 }
 
 #[test]

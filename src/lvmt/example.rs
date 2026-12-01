@@ -37,6 +37,16 @@ use super::{
 };
 use crate::types::ValueEntry;
 
+/// Why [`LvmtStorage::from_bootstrap`] clears the pending db.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ClearPending {
+    /// The pending db could not be recovered: an anomaly.
+    AfterFailedRecovery,
+    /// A truncation or an import reopens the store on its historical tip:
+    /// the normal path.
+    Reopen,
+}
+
 pub struct LvmtStorage<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> {
     pub(super) historical_db: Arc<D>,
 
@@ -157,7 +167,11 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
                         Falling back to bootstrap mode. ALL UNCONFIRMED COMMITS in the pending database will be LOST.",
                         e
                     );
-                    Self::from_bootstrap(historical_db, pending_db)
+                    Self::from_bootstrap(
+                        historical_db,
+                        pending_db,
+                        ClearPending::AfterFailedRecovery,
+                    )
                 }
             }
         }
@@ -260,7 +274,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
 
     #[cfg(fuzzing)]
     pub fn from_bootstrap_for_fuzzing(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
-        Self::from_bootstrap(historical_db, pending_db)
+        Self::from_bootstrap(historical_db, pending_db, ClearPending::AfterFailedRecovery)
     }
 
     /// Performs a bootstrap recovery.
@@ -271,7 +285,30 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// of `historical_db`.
     ///
     /// **Warning**: This operation will destroy all unconfirmed commits in `pending_db`.
-    pub(super) fn from_bootstrap(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+    ///
+    /// Also the normal way to reopen the store on its historical tip after a
+    /// truncation or an import (`why`: [`ClearPending::Reopen`]), which is
+    /// logged at INFO; after a failed recovery, each cleared schema is logged
+    /// at WARN.
+    pub(super) fn from_bootstrap(
+        historical_db: Arc<D>,
+        pending_db: Arc<P>,
+        why: ClearPending,
+    ) -> Result<Self> {
+        match why {
+            ClearPending::AfterFailedRecovery => {
+                for schema in ["FlatKV", "AmtNode", "SlotAllocation"] {
+                    log::warn!(
+                        "Clearing all pending data for schema {schema} as a remediation step \
+                        after a failed recovery, to discard potentially inconsistent data."
+                    );
+                }
+            }
+            ClearPending::Reopen => log::info!(
+                "Reopening the store on its historical tip: the pending part is dropped \
+                (normal after a truncation or a snapshot import)."
+            ),
+        }
         // 1. Clear the entire pending database.
         // Create a single WriteSchema for the entire atomic clearup operation.
         let pending_write_schema = P::write_schema();
