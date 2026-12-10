@@ -32,6 +32,17 @@ where
 
     type Key: TableKey + ToOwned<Owned = Self::Key> + Clone + Hash;
     type Value: TableValue + ToOwned<Owned = Self::Value> + Clone + Eq + Encode + Decode;
+
+    /// Whether some values of the schema are tombstones: values the schema's
+    /// user reads as "no value". The middleware never stores a deletion (see
+    /// [`super::truncate_history_from`]); a schema whose keys can be deleted
+    /// stores a tombstone instead, which [`super::gc_history_below`] reclaims.
+    const HAS_TOMBSTONES: bool = false;
+
+    /// Whether `value` is a tombstone; only called if [`Self::HAS_TOMBSTONES`].
+    fn is_tombstone(_value: &Self::Value) -> bool {
+        false
+    }
 }
 
 /// Marker for keys whose `Ord` agrees with the byte order of their `Encode` output.

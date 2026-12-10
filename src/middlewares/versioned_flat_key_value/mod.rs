@@ -18,6 +18,8 @@ pub mod table_schema;
 #[cfg(any(test, fuzzing))]
 pub mod tests;
 #[cfg(test)]
+mod gc_tests;
+#[cfg(test)]
 mod truncate_tests;
 
 use std::borrow::Cow;
@@ -1195,6 +1197,11 @@ pub fn truncate_history_from<
 /// ones already. `from` is a key encoding no greater than any key of the
 /// schema.
 ///
+/// If that last version below `floor` is a tombstone (see
+/// [`VersionedKeyValueSchema::is_tombstone`]), it goes too: the state at
+/// `floor` and above reads no value for the key either way. A tombstone at
+/// `floor` itself stays, until a later collection whose `floor` is above it.
+///
 /// Returns the history numbers in `[first, floor)` of the versions kept, of
 /// the keys `counts` accepts. Requires that `T` never stores a deletion, as
 /// [`truncate_history_from`].
@@ -1245,8 +1252,17 @@ pub fn gc_history_below<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKe
                     "a change below history number {floor} without an index record"
                 ))
             })?;
-        let keep_from = last_le_floor.min(floor);
-        if last_le_floor < floor && last_le_floor >= first && counts(&key) {
+        let reclaim = T::HAS_TOMBSTONES
+            && last_le_floor < floor
+            && change_history_table
+                .get_versioned_key(&last_le_floor, &key)?
+                .is_some_and(|value| T::is_tombstone(&value));
+        let keep_from = if reclaim {
+            floor
+        } else {
+            last_le_floor.min(floor)
+        };
+        if !reclaim && last_le_floor < floor && last_le_floor >= first && counts(&key) {
             kept.insert(last_le_floor);
         }
 
