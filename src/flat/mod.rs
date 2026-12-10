@@ -1,0 +1,25 @@
+//! A multi-version flat key-value store.
+//!
+//! Each commit is a version of a key-value state: keys and values are byte
+//! strings, and a commit changes some keys of its parent's state (writes a
+//! value or deletes the key). The commits form a tree; its root part is
+//! confirmed to a history, a chain of commits indexed by height, and the forks
+//! off it are dropped. The history can be truncated back to a height, and
+//! garbage-collected below a floor.
+//!
+//! It is built on the versioned key-value middleware: the pending part (the
+//! commits not confirmed yet, in memory, persisted in the pending database)
+//! and the history (in the historical database).
+
+mod error;
+mod storage;
+mod tables;
+#[cfg(test)]
+mod tests;
+mod value;
+
+pub use error::{FlatError, Result};
+pub use storage::{FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};
+pub use tables::{FlatHistoricalTable, FlatPendingTable};
+
+pub use crate::middlewares::{CommitID, CHANGE_ROOTS_PER_SNAPSHOT};

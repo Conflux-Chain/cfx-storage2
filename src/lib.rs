@@ -2,6 +2,7 @@
 
 pub mod backends;
 pub mod errors;
+pub mod flat;
 
 #[cfg(all(feature = "lvmt", fuzzing))]
 pub mod lvmt;

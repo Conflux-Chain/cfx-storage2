@@ -1,0 +1,229 @@
+//! The tables of the store: a historical database and a pending database,
+//! holding one versioned key-value schema, [`FlatKeyValues`].
+
+use std::{any::Any, sync::Arc};
+
+use lru::LruCache;
+use parking_lot::Mutex;
+
+use super::value::StoredValue;
+use crate::{
+    backends::{CacheMetrics, GenericWriteOperation, TableNameTrait, TableSchema},
+    middlewares::{
+        self,
+        table_schema::{HistoryIndicesTable, VersionedKeyValueSchema},
+        HistoricalTables,
+    },
+};
+
+/// The tables of the historical database. Their column ids are part of the
+/// format on disk.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum FlatHistoricalTable {
+    CommitId,
+    HistoryNumber,
+    HistoryChange,
+    HistoryIndex,
+    ReadableRange,
+    /// The import being written, if any.
+    ImportInProgress,
+}
+
+const HISTORICAL_TABLES: [FlatHistoricalTable; 6] = {
+    use FlatHistoricalTable::*;
+    [
+        CommitId,
+        HistoryNumber,
+        HistoryChange,
+        HistoryIndex,
+        ReadableRange,
+        ImportInProgress,
+    ]
+};
+
+/// The versioned key-value schema: keys and values are byte strings, a
+/// deletion is a tombstone (see [`StoredValue`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FlatKeyValues;
+
+impl VersionedKeyValueSchema for FlatKeyValues {
+    type HistoricalTableName = FlatHistoricalTable;
+    const HISTORY_CHANGE_TABLE: FlatHistoricalTable = FlatHistoricalTable::HistoryChange;
+    const HISTORY_INDEX_TABLE: FlatHistoricalTable = FlatHistoricalTable::HistoryIndex;
+
+    type PendingTableName = FlatPendingTable;
+    const PENDING_SNAPSHOT_TABLE: FlatPendingTable = FlatPendingTable::Snapshots;
+    const PENDING_WAL_TABLE: FlatPendingTable = FlatPendingTable::Wal;
+
+    type Key = Box<[u8]>;
+    type Value = StoredValue;
+
+    const HAS_TOMBSTONES: bool = true;
+
+    fn is_tombstone(value: &StoredValue) -> bool {
+        value.is_tombstone()
+    }
+}
+
+pub type CommitIdTable = middlewares::CommitIDSchema<FlatHistoricalTable>;
+pub type HistoryNumberTable = middlewares::HistoryNumberSchema<FlatHistoricalTable>;
+pub type ReadableRangeTable = middlewares::ReadableRangeSchema<FlatHistoricalTable>;
+type HistoryIndexTable = HistoryIndicesTable<FlatKeyValues>;
+
+impl HistoricalTables for FlatHistoricalTable {
+    const COMMIT_ID: Self = FlatHistoricalTable::CommitId;
+    const HISTORY_NUMBER: Self = FlatHistoricalTable::HistoryNumber;
+    const READABLE_RANGE: Self = FlatHistoricalTable::ReadableRange;
+}
+
+const COMMIT_ID_CACHE_CAPACITY: usize = 1_000;
+const HISTORY_INDEX_CACHE_CAPACITY: usize = 120_000;
+
+fn cache_len<T: TableSchema>(cache_any: &dyn Any) -> String {
+    cache_any
+        .downcast_ref::<Mutex<LruCache<Box<T::Key>, Option<Box<T::Value>>>>>()
+        .map(|c| c.lock().len())
+        .unwrap_or_default()
+        .to_string()
+}
+
+impl TableNameTrait for FlatHistoricalTable {
+    fn num_tables() -> u32 {
+        HISTORICAL_TABLES.len() as u32
+    }
+
+    /// The readable ranges and the import marker are small.
+    fn num_budgeted_tables() -> u32 {
+        4
+    }
+
+    fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String {
+        match FlatHistoricalTable::try_from(col_id) {
+            Ok(FlatHistoricalTable::CommitId) => cache_len::<CommitIdTable>(cache_any),
+            Ok(FlatHistoricalTable::HistoryIndex) => cache_len::<HistoryIndexTable>(cache_any),
+            _ => "N/A".to_string(),
+        }
+    }
+
+    /// The commit ids and the history indices are cached; a write invalidates
+    /// the entry of its key.
+    fn get_cache_capacity(col_id: u32) -> Option<usize> {
+        match FlatHistoricalTable::try_from(col_id) {
+            Ok(FlatHistoricalTable::CommitId) => Some(COMMIT_ID_CACHE_CAPACITY),
+            Ok(FlatHistoricalTable::HistoryIndex) => Some(HISTORY_INDEX_CACHE_CAPACITY),
+            _ => None,
+        }
+    }
+
+    fn apply_cache_update_policy(
+        _col_id: u32,
+        op: &dyn GenericWriteOperation<Self>,
+        cache_any: &Arc<dyn Any + Send + Sync>,
+        metrics: &Arc<CacheMetrics>,
+    ) {
+        op.invalidate_in_cache(cache_any, metrics);
+    }
+}
+
+impl From<FlatHistoricalTable> for u32 {
+    fn from(t: FlatHistoricalTable) -> Self {
+        t as u32
+    }
+}
+
+impl TryFrom<u32> for FlatHistoricalTable {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        HISTORICAL_TABLES.get(value as usize).copied().ok_or(())
+    }
+}
+
+impl From<FlatHistoricalTable> for &'static str {
+    fn from(t: FlatHistoricalTable) -> Self {
+        use FlatHistoricalTable::*;
+        match t {
+            CommitId => "commit_id",
+            HistoryNumber => "history_number",
+            HistoryChange => "history_change",
+            HistoryIndex => "history_index",
+            ReadableRange => "readable_range",
+            ImportInProgress => "import_in_progress",
+        }
+    }
+}
+
+/// The tables of the pending database. Their column ids are part of the
+/// format on disk.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum FlatPendingTable {
+    Snapshots,
+    Wal,
+}
+
+impl TableNameTrait for FlatPendingTable {
+    fn num_tables() -> u32 {
+        2
+    }
+
+    fn get_cache_size_for_col(_cache_any: &dyn Any, _col_id: u32) -> String {
+        "N/A".to_string()
+    }
+
+    fn get_cache_capacity(_col_id: u32) -> Option<usize> {
+        None
+    }
+
+    fn apply_cache_update_policy(
+        _col_id: u32,
+        _op: &dyn GenericWriteOperation<Self>,
+        _cache_any: &Arc<dyn Any + Send + Sync>,
+        _metrics: &Arc<CacheMetrics>,
+    ) {
+    }
+}
+
+impl From<FlatPendingTable> for u32 {
+    fn from(t: FlatPendingTable) -> Self {
+        t as u32
+    }
+}
+
+impl TryFrom<u32> for FlatPendingTable {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(FlatPendingTable::Snapshots),
+            1 => Ok(FlatPendingTable::Wal),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<FlatPendingTable> for &'static str {
+    fn from(t: FlatPendingTable) -> Self {
+        match t {
+            FlatPendingTable::Snapshots => "pending_snapshots",
+            FlatPendingTable::Wal => "pending_wal",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_column_ids() {
+        for (i, table) in HISTORICAL_TABLES.iter().enumerate() {
+            assert_eq!(u32::from(*table), i as u32);
+            assert_eq!(FlatHistoricalTable::try_from(i as u32), Ok(*table));
+        }
+        assert!(FlatHistoricalTable::try_from(HISTORICAL_TABLES.len() as u32).is_err());
+        for i in 0..FlatPendingTable::num_tables() {
+            assert_eq!(u32::from(FlatPendingTable::try_from(i).unwrap()), i);
+        }
+        assert!(FlatPendingTable::try_from(2).is_err());
+    }
+}
