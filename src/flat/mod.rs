@@ -11,6 +11,8 @@
 //! commits not confirmed yet, in memory, persisted in the pending database)
 //! and the history (in the historical database).
 
+#[cfg(test)]
+mod bench;
 mod error;
 mod history;
 mod import;
