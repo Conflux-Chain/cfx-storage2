@@ -18,6 +18,8 @@ pub use commit_id_schema::{
     CommitIDSchema, HistoricalTables, HistoryNumber, HistoryNumberSchema, ReadableRangeSchema,
 };
 pub use key_value_store_bulks::{ChangeKey, KeyValueStoreBulks};
+// Not every store built on the middleware uses all of it.
+#[allow(unused_imports)]
 pub use versioned_flat_key_value::{
     confirm_ids_to_history, confirm_maps_at_heights_to_history, confirm_maps_to_history,
     gc_history_below, historical_tip, primitives_clear_pending_schema, primitives_gc_until_height,
@@ -30,8 +32,10 @@ pub use versioned_flat_key_value::{
 };
 
 #[cfg(test)]
+#[allow(unused_imports)]
 pub use versioned_flat_key_value::snapshot_heights;
 #[cfg(any(test, fuzzing))]
+#[allow(unused_imports)]
 pub use versioned_flat_key_value::{
     clear_dir, clear_dir_then_create, gen_random_commit_id, gen_updates, get_rng_for_test,
 };
