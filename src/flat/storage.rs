@@ -13,19 +13,18 @@ use std::{
 
 use parking_lot::Mutex;
 
-#[cfg(test)]
-use super::FlatError;
 use super::{
     history::{
         begin_prefix_iter, prefix_range, readable_history_number, FlatHistory, HistoryShared,
         PrefixIter,
     },
+    import::ImportInProgressTable,
     tables::{
         CommitIdTable, FlatHistoricalTable, FlatKeyValues, FlatPendingTable, HistoryNumberTable,
         ReadableRangeTable,
     },
     value::StoredValue,
-    Result,
+    FlatError, Result,
 };
 use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, TableRead, WriteSchemaTrait},
@@ -64,6 +63,10 @@ pub struct FlatStorage<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<F
     snapshot_written_height: Arc<Mutex<u64>>,
     /// Shared with the detached readers of the history, see [`super::history`].
     pub(super) history: Arc<HistoryShared>,
+    /// The import being written, if any: its session (see [`super::import`]).
+    pub(super) importing: Option<u64>,
+    /// The number of imports begun since the store was opened.
+    pub(super) import_sessions: u64,
     /// Where to stop a write as if the process stopped there.
     #[cfg(test)]
     pub(super) crash_at: Option<CrashPoint>,
@@ -126,7 +129,18 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// - if the recovery fails (data the recovery cannot explain: a corruption
     ///   or a bug, logged as an error), the pending part is cleared and starts
     ///   on the historical tip.
+    ///
+    /// Then an import that was not finished is removed (see
+    /// [`Self::abort_import`]).
     pub fn new(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+        let mut storage = Self::open(historical_db, pending_db)?;
+        if storage.abort_import()? {
+            log::warn!("Removed an import of the flat store that was not finished.");
+        }
+        Ok(storage)
+    }
+
+    fn open(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
         if primitives_verify_schema_is_empty::<PendingSchema, P>(&pending_db).is_ok() {
             return Self::from_empty_pending(historical_db, pending_db);
         }
@@ -213,6 +227,8 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             last_gc_height: Arc::new(AtomicU64::new(0)),
             snapshot_written_height: Arc::new(Mutex::new(0)),
             history: Default::default(),
+            importing: None,
+            import_sessions: 0,
             #[cfg(test)]
             crash_at: None,
         }
@@ -418,6 +434,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         height: u64,
         pivot: CommitID,
     ) -> Result<Option<PendingSnapshot<P>>> {
+        if self.importing.is_some() {
+            return Err(FlatError::ImportInProgress);
+        }
         let new_root = self.cache.get_ancestor_commit_at_height(height, pivot)?;
         let pending_write_schema = P::write_schema();
         let Some((path, snapshot)) = self
@@ -578,6 +597,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     ) -> Result<()> {
         let db = self.historical_db.clone();
         let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
+        // An import being written is above the tip: removed too.
+        write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
+        self.importing = None;
         truncate_history_from::<D, FlatKeyValues>(
             db.clone(),
             first,
@@ -622,6 +644,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// unchanged. Costs time linear in the changes below `floor` since the last
     /// collection.
     pub fn gc_history(&mut self, floor: u64) -> Result<u64> {
+        if self.importing.is_some() {
+            return Err(FlatError::ImportInProgress);
+        }
         let history = self.history.clone();
         let _rewrite = history.lock.write();
         let Some((_, tip_height)) = self.historical_tip()? else {

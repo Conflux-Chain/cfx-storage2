@@ -13,6 +13,9 @@
 
 mod error;
 mod history;
+mod import;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod iter_tests;
 mod storage;
@@ -23,6 +26,7 @@ mod value;
 
 pub use error::{FlatError, Result};
 pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};
+pub use import::FlatImport;
 pub use storage::{FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};
 pub use tables::{FlatHistoricalTable, FlatPendingTable};
 

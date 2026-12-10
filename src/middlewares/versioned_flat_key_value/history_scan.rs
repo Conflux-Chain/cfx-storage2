@@ -21,8 +21,8 @@ use crate::{
 };
 
 /// Visits, in key order, the keys from `from` (inclusive) that have a version
-/// at or below `version`, with their value there (a tombstone included), until
-/// `visit` returns `false`.
+/// at or below `version`, with the last such version and their value there (a
+/// tombstone included), until `visit` returns `false`.
 ///
 /// Costs a read of every index record from `from` to the last key visited,
 /// and a point read in the change table for each key whose value at `version`
@@ -32,7 +32,7 @@ pub fn scan_history<T: VersionedKeyValueSchema>(
     change_history_table: &KeyValueStoreBulks<'_, HistoryChangeTable<T>>,
     version: HistoryNumber,
     from: T::Key,
-    mut visit: impl FnMut(T::Key, T::Value) -> Result<bool>,
+    mut visit: impl FnMut(T::Key, HistoryNumber, T::Value) -> Result<bool>,
 ) -> Result<()> {
     // The key whose records are being skipped: its record holding `version`
     // was met already, or it has none.
@@ -48,21 +48,23 @@ pub fn scan_history<T: VersionedKeyValueSchema>(
         }
         // The first record of `key` ending at or above `version`.
         done = Some(key.clone());
-        let value = match record.as_ref() {
+        let found = match record.as_ref() {
             HistoryIndices::Latest {
                 start_version_number,
                 range_encoding,
                 latest_value,
-            } if start_version_number + range_encoding.max_offset() <= version => {
-                latest_value.clone()
-            }
+            } if start_version_number + range_encoding.max_offset() <= version => latest_value
+                .clone()
+                .map(|value| (start_version_number + range_encoding.max_offset(), value)),
             record => match record.last_le(version, *end)? {
-                Some(found) => change_history_table.get_versioned_key(&found, key)?,
+                Some(found) => change_history_table
+                    .get_versioned_key(&found, key)?
+                    .map(|value| (found, value)),
                 None => None,
             },
         };
-        if let Some(value) = value {
-            if !visit(key.clone(), value)? {
+        if let Some((found, value)) = found {
+            if !visit(key.clone(), found, value)? {
                 return Ok(());
             }
         }

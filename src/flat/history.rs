@@ -146,7 +146,7 @@ fn collect_batch<D: DatabaseTrait<FlatHistoricalTable>>(
     if let Some(version) = version {
         let index = db.view::<HistoryIndicesTable<FlatKeyValues>>()?;
         let changes = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<FlatKeyValues>>()?);
-        scan_history::<FlatKeyValues>(&index, &changes, version, from, |key, value| {
+        scan_history::<FlatKeyValues>(&index, &changes, version, from, |key, _, value| {
             if !within(&key) {
                 return Ok(false);
             }

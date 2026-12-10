@@ -10,9 +10,10 @@ use crate::{
 pub enum FlatError {
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// A garbage collection was refused.
-    #[error("historical GC refused: {0}")]
-    GcRefused(&'static str),
+    /// A confirmation or a garbage collection was refused: an import is
+    /// being written.
+    #[error("an import is being written")]
+    ImportInProgress,
     /// The import does not go on top of the historical tip: its height is not
     /// above the tip.
     #[error("the import at height {height} is not above the historical tip {tip:?}")]
@@ -62,7 +63,7 @@ impl PartialEq for FlatError {
         use FlatError::*;
         match (self, other) {
             (Storage(e1), Storage(e2)) => e1 == e2,
-            (GcRefused(e1), GcRefused(e2)) => e1 == e2,
+            (ImportInProgress, ImportInProgress) => true,
             (
                 ImportNotAboveTip {
                     height: h1,
