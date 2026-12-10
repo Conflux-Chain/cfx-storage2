@@ -1,6 +1,5 @@
 use std::fmt::Debug;
 
-use ark_serialize::SerializationError;
 use thiserror::Error;
 
 use crate::middlewares::{
@@ -48,59 +47,10 @@ pub enum StorageError {
     #[error("Database initialization failed: {0}")]
     DbInitError(String),
 
-    #[error("MMR entry not found for commit {0:?}")]
-    MmrEntryNotFound(crate::middlewares::CommitID),
     #[error("the state at {0:?} is not readable: it is outside the readable ranges")]
     StateUnavailable(crate::middlewares::CommitID),
-    #[error("proof unavailable: {0}")]
-    ProofUnavailable(String),
     #[error("historical GC refused: {0}")]
     HistoryGc(&'static str),
-    #[error("snapshot sync: {0}")]
-    SnapshotSync(#[from] SnapshotSyncError),
-}
-
-/// Errors of the LVMT chain-level snapshot sync (`lvmt::snapshot_sync`).
-#[derive(Error, Debug, PartialEq, Eq)]
-pub enum SnapshotSyncError {
-    #[error("unsupported snapshot format version {0}")]
-    UnsupportedFormatVersion(u8),
-    #[error("malformed snapshot bytes: {0}")]
-    Malformed(&'static str),
-    #[error("commit {0:?} is not in the store")]
-    CommitNotFound(crate::middlewares::CommitID),
-    #[error("manifest is {size} bytes, over the limit of {max}")]
-    ManifestTooLarge { size: usize, max: usize },
-    #[error("chunk is {size} bytes, over the limit of {max}")]
-    ChunkTooLarge { size: usize, max: usize },
-    #[error("chunk is not listed in the manifest")]
-    UnknownChunk,
-    #[error("{0} chunks of the manifest have not been applied")]
-    Incomplete(usize),
-    #[error("snapshot fails verification: {0}")]
-    Invalid(&'static str),
-    /// The import goes on top of the store's historical tip, named as the base
-    /// of the manifest (`None`: an empty store); they differ. Truncate the store
-    /// or ask for a snapshot with the right base.
-    #[error("the base of the snapshot is {base:?}, the historical tip of the store is {tip:?}")]
-    BaseIsNotTheTip {
-        base: Option<(crate::middlewares::CommitID, u64)>,
-        tip: Option<(crate::middlewares::CommitID, u64)>,
-    },
-    /// The base's state root is not proven in the `hroot` of `N`: the local
-    /// history is on another fork than `N` (or the manifest is forged).
-    /// Truncate to the common ancestor and ask again.
-    #[error("the base of the snapshot is not an ancestor of the snapshot's commit")]
-    BaseNotAncestor,
-    /// The store is not writing this import (another one began since, or it
-    /// was aborted, or the store was reopened).
-    #[error("the store is not writing this import")]
-    ImportNotInProgress,
-    /// A truncation or an import step was refused: a snapshot export is being
-    /// prepared through a [`crate::HistoricalReader`]. Retry once it is
-    /// done.
-    #[error("a snapshot export is being prepared")]
-    ExportBeingPrepared,
 }
 
 impl From<DecodeError> for StorageError {
@@ -137,8 +87,6 @@ pub enum DecodeError {
     IncorrectLength,
     #[error("too short header")]
     TooShortHeader,
-    #[error("Cannot parse crypto element")]
-    CryptoError,
     #[error("Custom error: {0}")]
     Custom(&'static str),
     #[error("invalid bitmap data in decoded payload")]
@@ -146,12 +94,6 @@ pub enum DecodeError {
         #[from]
         source: BitmapValidationError,
     },
-}
-
-impl From<SerializationError> for DecodeError {
-    fn from(value: SerializationError) -> Self {
-        Self::CryptoError
-    }
 }
 
 pub type DecResult<T> = ::std::result::Result<T, DecodeError>;
@@ -175,11 +117,8 @@ impl PartialEq for StorageError {
             (InconsistentPendingFromRecovery, InconsistentPendingFromRecovery) => true,
             (InvalidConfig(e1), InvalidConfig(e2)) => e1 == e2,
             (DbInitError(e1), DbInitError(e2)) => e1 == e2,
-            (MmrEntryNotFound(e1), MmrEntryNotFound(e2)) => e1 == e2,
             (StateUnavailable(e1), StateUnavailable(e2)) => e1 == e2,
-            (ProofUnavailable(e1), ProofUnavailable(e2)) => e1 == e2,
             (HistoryGc(e1), HistoryGc(e2)) => e1 == e2,
-            (SnapshotSync(e1), SnapshotSync(e2)) => e1 == e2,
 
             (VersionNotFound, _) => false,
             (CommitIDNotFound, _) => false,
@@ -195,11 +134,8 @@ impl PartialEq for StorageError {
             (InconsistentPendingFromRecovery, _) => false,
             (InvalidConfig(_), _) => false,
             (DbInitError(_), _) => false,
-            (MmrEntryNotFound(_), _) => false,
             (StateUnavailable(_), _) => false,
-            (ProofUnavailable(_), _) => false,
             (HistoryGc(_), _) => false,
-            (SnapshotSync(_), _) => false,
         }
     }
 }

@@ -3,10 +3,11 @@ use ethereum_types::H256;
 
 use std::borrow::Cow;
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        HistoricalTableName, PendingTableName, TableSchema,
+        TableSchema,
     },
     errors::{DecResult, DecodeError},
     middlewares::CommitID,

@@ -29,7 +29,7 @@ pub mod primitives {
     //!
     //! **Warning**: These functions are low-level building blocks. You should generally
     //! prefer the high-level, encapsulated recovery functions provided by a concrete
-    //! application (e.g., `lvmt`), unless you are building a new composite application
+    //! store built on the middleware, unless you are building a new composite application
     //! yourself.
 
     mod read_tree_snapshot;
@@ -46,10 +46,10 @@ pub mod primitives {
 
     use super::super::{
         primitive::delete_wal_by_snapshot_id, DatabaseTrait, ModificationId, PendingKeyValueSchema,
-        PendingTableName, PersistenceTracker, RecoverMap, Result, SnapshotId, SnapshotKey,
-        SnapshotMapValue, SnapshotNodeDataType, SnapshotRecordType, SnapshotValue, SnapshotsTable,
-        TableItem, TableIter, TableRead, Tree, TreeSnapshot, TreeSnapshotNode, TreeWithTracker,
-        WalKey, WalKeySpecificPart, WalTable, WalValue,
+        PersistenceTracker, RecoverMap, Result, SnapshotId, SnapshotKey, SnapshotMapValue,
+        SnapshotNodeDataType, SnapshotRecordType, SnapshotValue, SnapshotsTable, TableItem,
+        TableIter, TableRead, Tree, TreeSnapshot, TreeSnapshotNode, TreeWithTracker, WalKey,
+        WalKeySpecificPart, WalTable, WalValue,
     };
 
     /// Executes the recovery logic for a single pending schema from the database.
@@ -57,7 +57,7 @@ pub mod primitives {
     /// Any required DB modifications are added to the provided write_schema.
     ///
     /// This is a low-level primitive. See the [module-level documentation](self) for usage guidelines.
-    pub fn recover_schema<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+    pub fn recover_schema<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
         db: &Arc<P>,
         write_schema: &P::WriteSchema,
         parent_of_root: Option<S::CommitId>,
@@ -193,7 +193,7 @@ pub mod primitives {
                         warn!(
                             "Rolling back WAL entry for incomplete 'change_root' transaction. \
                             schema_name={:?}, snapshot_id={}, modification_id={}, deleting_wal_key={:?}",
-                            S::KV_NAME,
+                            Into::<&'static str>::into(S::WAL_TABLE),
                             snapshot_id.0,
                             mod_id,
                             wal_key_cow.as_ref()
@@ -252,7 +252,7 @@ pub mod primitives {
             warn!(
                 "WAL replay finished for schema {:?}. Found newer, invalid snapshots above height {}. \
                 Deleting them.",
-                S::KV_NAME,
+                Into::<&'static str>::into(S::WAL_TABLE),
                 base_height
             );
             for invalid_snapshot_item_res in &mut iter {
@@ -309,7 +309,7 @@ pub mod primitives {
     /// records (e.g., in `SnapshotsTable` or `WalTable`) that are newer than the recovered snapshot.
     /// This function is intended to be called by a concrete application *after* it has committed
     /// that `write_schema` to the database.
-    pub fn verify_no_newer_records<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+    pub fn verify_no_newer_records<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
         db: &Arc<P>,
         newest_height: u64,
         tracker: &PersistenceTracker,
@@ -348,14 +348,14 @@ mod tests {
     use super::super::{
         format::{SnapshotsTable, WalTable},
         test_util::{k, setup_db_with_snapshots_and_wals, TestSchema},
-        DatabaseTrait, ModificationId, PendingTableName, PersistenceTracker, RecoverRecord,
-        RecoveryError, SnapshotId, SnapshotKey, SnapshotKeyTreePart, SnapshotMapValue,
-        SnapshotNodeDataType, SnapshotRecordType, SnapshotValue, StorageError, TableSchema,
-        TreeWithTracker, ValueEntry, WalKey, WalKeySpecificPart, WalValue, WrappedInMemoryDb,
-        WriteSchemaTrait,
+        DatabaseTrait, ModificationId, PersistenceTracker, RecoverRecord, RecoveryError,
+        SnapshotId, SnapshotKey, SnapshotKeyTreePart, SnapshotMapValue, SnapshotNodeDataType,
+        SnapshotRecordType, SnapshotValue, StorageError, TableSchema, TreeWithTracker, ValueEntry,
+        WalKey, WalKeySpecificPart, WalValue, WrappedInMemoryDb, WriteSchemaTrait,
     };
     use super::primitives::*;
     use crate::backends::serde::Decode;
+    use crate::middlewares::test_tables::TestPendingTable;
     use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
     // --------------------- recover_schema ---------------------
@@ -363,8 +363,8 @@ mod tests {
     #[test]
     fn test_recover_no_snapshot_found_on_empty_db() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let parent_of_root = Some(H256::from_low_u64_be(99));
         let height_of_root = 100;
 
@@ -384,13 +384,13 @@ mod tests {
     #[test]
     fn test_recover_no_snapshot_found_on_edge_case() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
 
         // An empty snapshot below the recovery height and nothing after it: the
         // pending db does not reach the recovery height.
         setup_db_with_snapshots_and_wals(&db, &[(99, 1, 0, 0)]);
 
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let parent_of_root = Some(H256::from_low_u64_be(99));
         let height_of_root = 100;
 
@@ -410,8 +410,8 @@ mod tests {
     #[test]
     fn test_recover_inconsistent_snapshot_state_cid() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema_setup = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema_setup = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let recovery_height = 10;
         let correct_parent_cid = H256::from_low_u64_be(1);
@@ -434,7 +434,7 @@ mod tests {
         db.commit(write_schema_setup).unwrap();
 
         // Act
-        let write_schema_recover = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema_recover = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let result = recover_schema::<TestSchema, _>(
             &db,
             &write_schema_recover,
@@ -454,8 +454,8 @@ mod tests {
     #[test]
     fn test_recover_inconsistent_snapshot_state_height() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema_setup = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema_setup = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let correct_recovery_height = 10;
         let wrong_recovery_height = 11;
@@ -478,7 +478,7 @@ mod tests {
         db.commit(write_schema_setup).unwrap();
 
         // Act
-        let write_schema_recover = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema_recover = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let result = recover_schema::<TestSchema, _>(
             &db,
             &write_schema_recover,
@@ -498,8 +498,8 @@ mod tests {
     #[test]
     fn test_recover_simple_snapshot_no_wal() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema_setup = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema_setup = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let height = 10;
         let parent_cid = Some(H256::from_low_u64_be(1));
@@ -566,7 +566,7 @@ mod tests {
         db.commit(write_schema_setup).unwrap();
 
         // Act
-        let write_schema_recover = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema_recover = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let result =
             recover_schema::<TestSchema, _>(&db, &write_schema_recover, parent_cid, height)
                 .unwrap();
@@ -599,8 +599,8 @@ mod tests {
     #[test]
     fn test_recover_with_wal_replay_and_cleanup() {
         // Arrange: Setup a complex DB state
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema_setup = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema_setup = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         // -- Valid Snapshot (height=10, sid=5) --
         let height10 = 10;
@@ -740,7 +740,7 @@ mod tests {
         db.commit(write_schema_setup).unwrap();
 
         // Act
-        let write_schema_recover = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema_recover = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let result =
             recover_schema::<TestSchema, _>(&db, &write_schema_recover, parent10, height10)
                 .unwrap();
@@ -785,10 +785,10 @@ mod tests {
     fn test_recover_cleans_up_the_wal_of_every_newer_snapshot() {
         // A valid (empty) snapshot at the recovery height and two newer, invalid
         // ones. Format: (height, snapshot_id, num_wal_records, num_node_records).
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
         setup_db_with_snapshots_and_wals(&db, &[(10, 5, 0, 0), (20, 6, 2, 1), (30, 7, 3, 1)]);
 
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let result = recover_schema::<TestSchema, _>(&db, &write_schema, None, 10).unwrap();
         assert_eq!(result.tracker.snapshot_id, SnapshotId(5));
 
@@ -818,13 +818,13 @@ mod tests {
     /// `write_snapshots`, then commits `commits_after` more. Each operation is committed
     /// on its own. Returns the in-memory state.
     fn log_with_deferred_snapshots(
-        db: &Arc<WrappedInMemoryDb<PendingTableName>>,
+        db: &Arc<WrappedInMemoryDb<TestPendingTable>>,
         commits: u64,
         change_roots: u64,
         commits_after: u64,
         write_snapshots: bool,
     ) -> TreeWithTracker<TestSchema> {
-        type Db = WrappedInMemoryDb<PendingTableName>;
+        type Db = WrappedInMemoryDb<TestPendingTable>;
         let write_schema = Db::write_schema();
         let mut state =
             super::super::primitives_initialize_empty_schema::<TestSchema>(&write_schema, None, 0);
@@ -877,12 +877,12 @@ mod tests {
     /// Recovers at the root of `expected` and checks it is recovered exactly, with
     /// nothing to delete, except for the tracker if `expected_tracker` is given.
     fn assert_recovers_to(
-        db: &Arc<WrappedInMemoryDb<PendingTableName>>,
+        db: &Arc<WrappedInMemoryDb<TestPendingTable>>,
         expected: &TreeWithTracker<TestSchema>,
         expected_tracker: Option<PersistenceTracker>,
     ) {
         let expected_tracker = expected_tracker.as_ref().unwrap_or(&expected.tracker);
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let recovered = recover_schema::<TestSchema, _>(
             db,
             &write_schema,
@@ -910,7 +910,7 @@ mod tests {
         // The last change_root moves on to a new snapshot ID, then more commits are
         // logged under it; or a few more change_roots are as well.
         for (change_roots, commits_after) in [(n, 0), (n, 2), (n + 2, 2), (2 * n + 1, 1)] {
-            let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+            let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
             let state = log_with_deferred_snapshots(&db, 3 * n, change_roots, commits_after, false);
             assert_eq!(state.tracker.snapshot_id, SnapshotId(change_roots / n));
             // Nothing logged under the new snapshot ID yet: recovery cannot tell it was
@@ -929,7 +929,7 @@ mod tests {
     fn test_recover_from_a_deferred_snapshot_written() {
         let n = crate::middlewares::CHANGE_ROOTS_PER_SNAPSHOT;
         for (change_roots, commits_after) in [(n, 0), (n, 2), (n + 2, 2), (2 * n + 1, 1)] {
-            let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+            let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
             let state = log_with_deferred_snapshots(&db, 3 * n, change_roots, commits_after, true);
             assert_recovers_to(&db, &state, None);
         }
@@ -940,17 +940,17 @@ mod tests {
         // The pending db kept the change_root that moved on to a new snapshot ID, never
         // written, and commits logged after it, but the historical db lost it.
         let n = crate::middlewares::CHANGE_ROOTS_PER_SNAPSHOT;
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
         log_with_deferred_snapshots(&db, 3 * n, n, 2, false);
         let expected = log_with_deferred_snapshots(
-            &Arc::new(WrappedInMemoryDb::<PendingTableName>::empty()),
+            &Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty()),
             3 * n,
             n - 1,
             0,
             false,
         );
 
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let recovered =
             recover_schema::<TestSchema, _>(&db, &write_schema, Some(cid(n - 2)), n - 1).unwrap();
         assert_eq!(recovered.tracker, expected.tracker);
@@ -985,8 +985,8 @@ mod tests {
     #[test]
     fn test_verify_no_newer_records_clean_ok() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         // Prepare a latest snapshot at height=10, sid=5.
         // Only an exact-height snapshot record exists; verify checks strictly greater height.
@@ -1021,8 +1021,8 @@ mod tests {
     #[test]
     fn test_verify_no_newer_records_detects_newer_snapshot() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let ws = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let ws = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         // Latest point: height=10, sid=5, next_mod_id=3
         let newest_height = 10;
@@ -1063,8 +1063,8 @@ mod tests {
     #[test]
     fn test_verify_no_newer_records_detects_newer_wal_same_snapshot_higher_or_equal_mod() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let ws = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let ws = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let newest_height = 10;
         let newest_sid = SnapshotId(5);
@@ -1106,8 +1106,8 @@ mod tests {
     #[test]
     fn test_verify_no_newer_records_detects_newer_wal_higher_snapshot_any_mod() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let ws = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let ws = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let newest_height = 10;
         let newest_sid = SnapshotId(5);
@@ -1148,8 +1148,8 @@ mod tests {
     #[test]
     fn test_verify_no_newer_records_older_wal_is_ok() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let ws = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let ws = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         let newest_height = 10;
         let newest_sid = SnapshotId(5);

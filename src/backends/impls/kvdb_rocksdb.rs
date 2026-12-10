@@ -1,5 +1,5 @@
 use std::{
-    any::{Any, TypeId},
+    any::Any,
     borrow::{Borrow, Cow},
     collections::HashMap,
     marker::PhantomData,
@@ -17,10 +17,7 @@ use super::super::{
     DatabaseTrait, TableIter, TableRead,
 };
 use crate::{
-    backends::{
-        table_name::TableNameTrait, write_schema::HybridWriteSchemaNoSubkey, HistoricalTableName,
-        TableReader,
-    },
+    backends::{table_name::TableNameTrait, write_schema::HybridWriteSchemaNoSubkey, TableReader},
     errors::{DatabaseError, Result},
 };
 
@@ -336,11 +333,14 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
         println!("{:-<width$}", "", width = TABLE_WIDTH);
         println!(
             "{:<12} | {:<28} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
-            "Historical?", "Table Name", "Size", "Hit Rate", "Hits", "Misses", "Puts", "Evictions", "Pops", "Not Pops"
+            "Database", "Table Name", "Size", "Hit Rate", "Hits", "Misses", "Puts", "Evictions", "Pops", "Not Pops"
         );
         println!("{:-<width$}", "", width = TABLE_WIDTH);
 
-        let is_historical = TypeId::of::<TN>() == TypeId::of::<HistoricalTableName>();
+        let db_name = std::any::type_name::<TN>()
+            .rsplit("::")
+            .next()
+            .unwrap_or_default();
 
         let caches_map = self.caches.lock();
         let metrics_map = self.metrics.lock();
@@ -371,7 +371,7 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
 
             println!(
                 "{:<12} | {:<28} | {:>10} | {:>9.2}% | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
-                if is_historical { "Yes" } else { "No" },
+                db_name,
                 table_name,
                 cache_size_str,
                 hit_rate,
@@ -503,15 +503,77 @@ mod tests {
 
     use std::{borrow::Cow, sync::atomic::Ordering, sync::Arc};
 
-    use super::{test_hooks, WrappedRocksDb};
-    use crate::{
-        backends::{DatabaseTrait, HistoricalTableName, WriteSchemaTrait},
-        middlewares::{CommitID, CommitIDSchema},
+    use std::any::Any;
+
+    use ethereum_types::H256;
+
+    use super::{test_hooks, CacheMetrics, WrappedRocksDb};
+    use crate::backends::{
+        DatabaseTrait, GenericWriteOperation, TableNameTrait, TableSchema, WriteSchemaTrait,
     };
 
-    fn write_number(db: &WrappedRocksDb<HistoricalTableName>, id: CommitID, n: u64) {
-        let write_schema = WrappedRocksDb::<HistoricalTableName>::write_schema();
-        write_schema.write::<CommitIDSchema>((Cow::Owned(id), Some(Cow::Owned(n))));
+    /// A database with one cached table, whose writes invalidate the cache.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum CachedTableName {
+        Numbers,
+    }
+
+    impl TableNameTrait for CachedTableName {
+        fn num_tables() -> u32 {
+            1
+        }
+
+        fn get_cache_size_for_col(_cache_any: &dyn Any, _col_id: u32) -> String {
+            "N/A".to_string()
+        }
+
+        fn get_cache_capacity(col_id: u32) -> Option<usize> {
+            (col_id == 0).then_some(1_000)
+        }
+
+        fn apply_cache_update_policy(
+            _col_id: u32,
+            op: &dyn GenericWriteOperation<Self>,
+            cache_any: &Arc<dyn Any + Send + Sync>,
+            metrics: &Arc<CacheMetrics>,
+        ) {
+            op.invalidate_in_cache(cache_any, metrics);
+        }
+    }
+
+    impl From<CachedTableName> for u32 {
+        fn from(_: CachedTableName) -> Self {
+            0
+        }
+    }
+
+    impl TryFrom<u32> for CachedTableName {
+        type Error = ();
+
+        fn try_from(value: u32) -> Result<Self, Self::Error> {
+            (value == 0).then_some(CachedTableName::Numbers).ok_or(())
+        }
+    }
+
+    impl From<CachedTableName> for &'static str {
+        fn from(_: CachedTableName) -> Self {
+            "numbers"
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NumberTable;
+
+    impl TableSchema for NumberTable {
+        type TableName = CachedTableName;
+        const NAME: CachedTableName = CachedTableName::Numbers;
+        type Key = H256;
+        type Value = u64;
+    }
+
+    fn write_number(db: &WrappedRocksDb<CachedTableName>, id: H256, n: u64) {
+        let write_schema = WrappedRocksDb::<CachedTableName>::write_schema();
+        write_schema.write::<NumberTable>((Cow::Owned(id), Some(Cow::Owned(n))));
         db.commit(write_schema).unwrap();
     }
 
@@ -523,9 +585,9 @@ mod tests {
         let path = "__test_a_read_overlapping_a_batch_does_not_cache_its_value";
         clear_dir_then_create(path);
         {
-            let db = Arc::new(WrappedRocksDb::<HistoricalTableName>::open(path).unwrap());
-            let table = db.view::<CommitIDSchema>().unwrap();
-            let id = CommitID::repeat_byte(1);
+            let db = Arc::new(WrappedRocksDb::<CachedTableName>::open(path).unwrap());
+            let table = db.view::<NumberTable>().unwrap();
+            let id = H256::repeat_byte(1);
             let get = || table.get(&id).unwrap().map(|n| n.into_owned());
             write_number(&db, id, 1);
 
@@ -535,7 +597,7 @@ mod tests {
             assert_eq!(get(), Some(2));
 
             // The second read missed without overlap and filled: now a hit.
-            let metrics = db.metrics.lock()[&HistoricalTableName::CommitID.into()].clone();
+            let metrics = db.metrics.lock()[&CachedTableName::Numbers.into()].clone();
             let hits = metrics.hits.load(Ordering::Relaxed);
             assert_eq!(get(), Some(2));
             assert_eq!(metrics.hits.load(Ordering::Relaxed), hits + 1);

@@ -1,5 +1,5 @@
 use crate::{
-    backends::{DatabaseTrait, PendingTableName, TableNameTrait, WriteSchemaTrait},
+    backends::{DatabaseTrait, TableNameTrait, WriteSchemaTrait},
     errors::Result,
 };
 
@@ -22,12 +22,13 @@ where
 pub type NeedNext = bool;
 pub type IsCompleted = bool;
 
-pub trait KeyValueStoreManager<K, V, C, P>
+pub trait KeyValueStoreManager<K, V, C, TN, P>
 where
     K: 'static,
     V: 'static,
     C: 'static,
-    P: DatabaseTrait<PendingTableName>,
+    TN: TableNameTrait,
+    P: DatabaseTrait<TN>,
 {
     type Store<'a>: 'a + KeyValueStoreRead<K, V>
     where

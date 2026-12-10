@@ -1,4 +1,4 @@
-use crate::backends::{DatabaseTrait, PendingTableName};
+use crate::backends::DatabaseTrait;
 
 use super::pending_schema::ConfirmedPathInfo;
 use super::persistence::{
@@ -22,7 +22,7 @@ pub struct TreeWithTracker<S: PendingKeyValueSchema> {
 }
 
 impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
-    pub fn add_root<P: DatabaseTrait<PendingTableName>>(
+    pub fn add_root<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         modifications: RecoverMap<S>,
@@ -35,7 +35,7 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
         Ok(())
     }
 
-    pub fn add_non_root_node<P: DatabaseTrait<PendingTableName>>(
+    pub fn add_non_root_node<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         parent_commit_id: S::CommitId,
@@ -58,7 +58,7 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
     }
 
     /// Do nothing if the given `commit_id` was already the current root. See [Tree::change_root].
-    pub fn change_root<P: DatabaseTrait<PendingTableName>>(
+    pub fn change_root<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         write_schema: &P::WriteSchema,
@@ -77,7 +77,7 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
     /// Like [`change_root`](Self::change_root), but if the tracker moves on to a new
     /// snapshot, returns the copy of the tree to write as that snapshot instead of
     /// writing it, see [`DeferredSnapshot`].
-    pub fn change_root_deferring_snapshot<P: DatabaseTrait<PendingTableName>>(
+    pub fn change_root_deferring_snapshot<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         write_schema: &P::WriteSchema,
@@ -102,7 +102,7 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
         self.tree.change_root(commit_id)
     }
 
-    pub fn make_pivot<P: DatabaseTrait<PendingTableName>>(
+    pub fn make_pivot<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         write_schema: &P::WriteSchema,
@@ -114,7 +114,7 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
         Ok(in_memory_res)
     }
 
-    pub fn discard<P: DatabaseTrait<PendingTableName>>(
+    pub fn discard<P: DatabaseTrait<S::TableName>>(
         &mut self,
         commit_id: S::CommitId,
         write_schema: &P::WriteSchema,

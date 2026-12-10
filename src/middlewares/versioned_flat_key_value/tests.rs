@@ -5,11 +5,9 @@ use super::{
     pending_part::pending_schema::PendingKeyValueConfig, table_schema::VersionedKeyValueSchema,
     VersionedStore,
 };
+use crate::middlewares::test_tables::{TestHistoricalTable, TestPendingTable};
 use crate::{
-    backends::{
-        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, HistoricalTableName, PendingTableName,
-        VersionedKVName, WrappedInMemoryDb,
-    },
+    backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
     errors::Result,
     middlewares::{
         primitives_initialize_empty_schema, primitives_verify_schema_is_empty,
@@ -33,7 +31,9 @@ use rand_chacha::{
     ChaChaRng,
 };
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedStore<'_, '_, T, P> {
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
+    VersionedStore<'_, '_, T, P>
+{
     #[cfg(any(test, fuzzing))]
     pub fn check_consistency(&self) -> Result<()> {
         if self.check_consistency_inner().is_err() {
@@ -151,7 +151,7 @@ impl<K: 'static + Ord, V: 'static + Clone> KeyValueStoreRead<K, V> for MockOneSt
 }
 
 #[derive(Debug)]
-pub struct MockVersionedStore<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+pub struct MockVersionedStore<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> {
     pending: MockTree<T>,
     history: HashMap<CommitID, (Option<CommitID>, MockStore<T>)>,
     _phantom: PhantomData<P>,
@@ -171,10 +171,14 @@ struct MockNode<T: VersionedKeyValueSchema> {
     store: MockStore<T>,
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
-    KeyValueStoreManager<T::Key, T::Value, CommitID, P> for MockVersionedStore<T, P>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
+    KeyValueStoreManager<T::Key, T::Value, CommitID, T::PendingTableName, P>
+    for MockVersionedStore<T, P>
 {
-    type Store<'a> = MockOneStore<T::Key, T::Value> where Self: 'a;
+    type Store<'a>
+        = MockOneStore<T::Key, T::Value>
+    where
+        Self: 'a;
 
     fn get_versioned_store<'s>(
         &'s self,
@@ -245,7 +249,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> MockVersionedStore<T, P> {
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> MockVersionedStore<T, P> {
     fn discard_inner(&mut self, commit: CommitID) -> Result<bool> {
         // dbg!(commit);
 
@@ -384,7 +388,7 @@ impl<T: Eq + std::hash::Hash + Clone> UniqueVec<T> {
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> MockVersionedStore<T, P> {
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> MockVersionedStore<T, P> {
     pub fn build(
         history_cids: UniqueVec<CommitID>,
         history_updates: Vec<HashMap<T::Key, Option<T::Value>>>,
@@ -649,7 +653,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> MockVersion
 struct TestSchema;
 
 impl VersionedKeyValueSchema for TestSchema {
-    const NAME: VersionedKVName = VersionedKVName::FlatKV;
+    crate::middlewares::test_tables::test_schema_tables!();
     type Key = u64;
     type Value = u64;
 }
@@ -753,7 +757,7 @@ pub struct TestParams {
 }
 
 #[allow(clippy::type_complexity)]
-fn gen_init<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>>(
+fn gen_init<D: DatabaseTrait<TestHistoricalTable>, P: DatabaseTrait<TestPendingTable>>(
     historical_db: Arc<D>,
     pending_db: Arc<P>,
     test_params: TestParams,
@@ -809,7 +813,7 @@ fn gen_init<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTable
         );
     let pending_part: VersionedMap<_, P> = VersionedMap::from_initialized_state(tree_with_tracker);
 
-    confirm_ids_to_history::<D>(
+    confirm_ids_to_history::<_, D>(
         historical_db.clone(),
         0,
         &NonEmpty::from_vec(history_cids.clone().into_vec()).unwrap(),
@@ -869,7 +873,7 @@ struct VersionedStoreProxy<
     'cache,
     'db,
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 > {
     mock_store: &'a mut MockVersionedStore<T, P>,
     real_store: &'b mut VersionedStore<'cache, 'db, T, P>,
@@ -883,7 +887,7 @@ impl<
         'cache,
         'db,
         T: VersionedKeyValueSchema<Key = u64, Value = u64>,
-        P: DatabaseTrait<PendingTableName>,
+        P: DatabaseTrait<T::PendingTableName>,
     > VersionedStoreProxy<'a, 'b, 'c, 'cache, 'db, T, P>
 where
     T::Value: PartialEq,
@@ -1042,7 +1046,7 @@ where
     }
 }
 
-impl<T: VersionedKeyValueSchema<Key = u64, Value = u64>, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema<Key = u64, Value = u64>, P: DatabaseTrait<T::PendingTableName>>
     VersionedStoreProxy<'_, '_, '_, '_, '_, T, P>
 {
     fn get_versioned_store(
@@ -1268,8 +1272,8 @@ impl<T: VersionedKeyValueSchema<Key = u64, Value = u64>, P: DatabaseTrait<Pendin
 }
 
 fn test_versioned_store<
-    D: DatabaseTrait<HistoricalTableName>,
-    P: DatabaseTrait<PendingTableName>,
+    D: DatabaseTrait<TestHistoricalTable>,
+    P: DatabaseTrait<TestPendingTable>,
 >(
     historical_db: D,
     pending_db: P,
@@ -1482,7 +1486,7 @@ fn tests_versioned_store_inmemory() {
     let historical_db = WrappedInMemoryDb::empty();
     let pending_db = WrappedInMemoryDb::empty();
 
-    test_versioned_store::<_, WrappedInMemoryDb<PendingTableName>>(
+    test_versioned_store::<_, WrappedInMemoryDb<TestPendingTable>>(
         historical_db,
         pending_db,
         2,

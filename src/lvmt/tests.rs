@@ -9,12 +9,11 @@ use rand_chacha::ChaChaRng;
 
 use amt::{AmtParams, CreateMode};
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
+use crate::lvmt::LvmtError;
 use crate::{
-    backends::{
-        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, HistoricalTableName, PendingTableName,
-        WrappedInMemoryDb,
-    },
-    errors::Result,
+    backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
+    lvmt::Result,
     lvmt::types::{LvmtValue, KEY_SLOT_SIZE},
     middlewares::{
         clear_dir, clear_dir_then_create, confirm_ids_to_history, confirm_maps_to_history,
@@ -415,9 +414,9 @@ fn test_lvmt_recovery_historical_ahead<
             assert!(
                 matches!(
                     db_res,
-                    Err(StorageError::RecoveryError(
+                    Err(LvmtError::Storage(StorageError::RecoveryError(
                         RecoveryError::NoValidSnapshotFound
-                    ))
+                    )))
                 ),
                 "Expected recovery to fail with NoValidSnapshotFound"
             );
@@ -857,7 +856,7 @@ fn test_lvmt_commit_with_empty_changes() {
 
 #[test]
 fn test_lvmt_leaf_with_multiple_keys() {
-    use crate::utils::hash::blake2s;
+    use crate::lvmt::hash::blake2s;
 
     // Random keys almost never share a leaf (2^32 leaves at depth 1), so search for
     // two keys whose digests share the first 4 bytes (= the depth-1 leaf id).
@@ -1481,7 +1480,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             // historical part
             let historical_write_schema = D::write_schema();
 
-            confirm_ids_to_history::<D>(
+            confirm_ids_to_history::<_, D>(
                 self.historical_db.clone(),
                 start_height,
                 commit_ids,
@@ -2189,7 +2188,7 @@ fn test_lvmt_commit_dry_run() {
     let id = gen_novel_commit_id(&mut rng, &mut previous_commits);
     assert_eq!(
         db.as_manager().unwrap().commit_prepared(id, prepared_b).unwrap_err(),
-        StorageError::CommitIDNotFound
+        StorageError::CommitIDNotFound.into()
     );
     assert!(db.as_manager().unwrap().commit_prepared(id, prepared_a).is_err());
     assert!(db
@@ -2237,7 +2236,9 @@ fn test_lvmt_commit_order_independent() {
     let key = |tail: u8| -> Box<[u8]> {
         let mut digest = [0u8; 32];
         digest[31] = tail;
-        [crate::lvmt::types::TEST_DIGEST_PREFIX, &digest[..]].concat().into()
+        [crate::lvmt::types::TEST_DIGEST_PREFIX, &digest[..]]
+            .concat()
+            .into()
     };
     let changes: Vec<(Box<[u8]>, Option<Box<[u8]>>)> = (1..=8u8)
         .map(|i| (key(i), Some(u64_to_boxed_u8(i as u64))))
@@ -2266,12 +2267,20 @@ fn test_lvmt_commit_order_independent() {
     let genesis = db
         .as_manager()
         .unwrap()
-        .commit(None, H256::repeat_byte(1), with_dup(changes).into_iter(), &AMT)
+        .commit(
+            None,
+            H256::repeat_byte(1),
+            with_dup(changes).into_iter(),
+            &AMT,
+        )
         .unwrap();
     assert_eq!(genesis, expected);
     let next: Vec<(Box<[u8]>, Option<Box<[u8]>>)> = (9..=14u8)
         .map(|i| (key(i), Some(u64_to_boxed_u8(i as u64))))
-        .chain([(key(3), None), (u64_to_boxed_u8(5), Some(u64_to_boxed_u8(50)))])
+        .chain([
+            (key(3), None),
+            (u64_to_boxed_u8(5), Some(u64_to_boxed_u8(50))),
+        ])
         .collect();
     let mut reversed = next.clone();
     reversed.reverse();
@@ -2281,7 +2290,12 @@ fn test_lvmt_commit_order_independent() {
     let root = db
         .as_manager()
         .unwrap()
-        .commit(Some(H256::repeat_byte(1)), H256::repeat_byte(2), reversed.into_iter(), &AMT)
+        .commit(
+            Some(H256::repeat_byte(1)),
+            H256::repeat_byte(2),
+            reversed.into_iter(),
+            &AMT,
+        )
         .unwrap();
     assert_eq!(dry, root);
     db.as_manager()
@@ -2504,10 +2518,12 @@ fn test_lvmt_confirm_at_the_height_of_the_given_commit() {
     let expected = read_all(&db);
 
     // The given commit is the pending root itself: nothing to move.
-    db.confirmed_pending_to_history_with_height(0, chain[0]).unwrap();
+    db.confirmed_pending_to_history_with_height(0, chain[0])
+        .unwrap();
     assert_eq!(db.as_reader().unwrap().historical_tip().unwrap(), None);
 
-    db.confirmed_pending_to_history_with_height(3, chain[3]).unwrap();
+    db.confirmed_pending_to_history_with_height(3, chain[3])
+        .unwrap();
     let reader = db.as_reader().unwrap();
     assert!(!reader.is_newer_than_pending_root(3));
     assert!(reader.is_newer_than_pending_root(4));

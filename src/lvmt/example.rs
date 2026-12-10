@@ -11,19 +11,17 @@ use std::{
 
 use parking_lot::Mutex;
 
+use crate::lvmt::table_name::{HistoricalTableName, HistoryNumberSchema, PendingTableName};
 use crate::{
-    backends::{
-        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, HistoricalTableName, PendingTableName,
-        TableRead, WriteSchemaTrait,
-    },
-    errors::Result,
+    backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, TableRead, WriteSchemaTrait},
+    lvmt::Result,
     middlewares::{
         confirm_ids_to_history, confirm_maps_to_history, height_to_history_number,
         history_number_to_height, primitives_clear_pending_schema, primitives_gc_until_height,
         primitives_initialize_empty_schema, primitives_recover_schema,
         primitives_verify_no_newer_records, primitives_verify_schema_is_empty, CommitID,
-        DeferredSnapshot, HistoryNumberSchema, KeyValueStoreBulks, PendingKeyValueConfig,
-        TreeWithTracker, VersionedStore, VersionedStoreCache, VersionedStoreReader,
+        DeferredSnapshot, KeyValueStoreBulks, PendingKeyValueConfig, TreeWithTracker,
+        VersionedStore, VersionedStoreCache, VersionedStoreReader,
     },
     StorageError,
 };
@@ -109,7 +107,8 @@ impl LvmtStorage<WrappedRocksDb<HistoricalTableName>, WrappedRocksDb<PendingTabl
         if historical_canon_path == pending_canon_path {
             return Err(StorageError::InvalidConfig(
                 "Historical and pending database paths cannot be the same.".to_string(),
-            ));
+            )
+            .into());
         }
 
         let historical_db = WrappedRocksDb::open(historical_db_path).map_err(|e| {
@@ -433,7 +432,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
         if kv_tree_with_tracker.tracker != amt_tree_with_tracker.tracker
             || kv_tree_with_tracker.tracker != slot_tree_with_tracker.tracker
         {
-            return Err(crate::StorageError::InconsistentPendingFromRecovery);
+            return Err(crate::StorageError::InconsistentPendingFromRecovery.into());
         }
 
         let tracker = &kv_tree_with_tracker.tracker;
@@ -660,14 +659,14 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
 
 impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> LvmtStorage<D, P> {
     pub(super) fn commit_to_pending_db(&self, pending_write_schema: P::WriteSchema) -> Result<()> {
-        self.pending_db.commit(pending_write_schema)
+        Ok(self.pending_db.commit(pending_write_schema)?)
     }
 
     pub(super) fn commit_to_historical_db(
         &self,
         write_schema: <D as DatabaseTrait<HistoricalTableName>>::WriteSchema,
     ) -> Result<()> {
-        self.historical_db.commit(write_schema)
+        Ok(self.historical_db.commit(write_schema)?)
     }
 
     /// Promotes an ancestor of `pivot_commit_id` at `new_root_height` to become the new pending root.
@@ -815,7 +814,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             // historical part
             let historical_write_schema = D::write_schema();
 
-            confirm_ids_to_history::<D>(
+            confirm_ids_to_history::<_, D>(
                 self.historical_db.clone(),
                 start_height,
                 commit_ids,

@@ -3,8 +3,9 @@ use std::{fmt::Debug, hash::Hash};
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        HistoricalTableName, TableKey, TableSchema, TableValue, VersionedKVName,
+        TableKey, TableNameTrait, TableSchema, TableValue,
     },
+    middlewares::HistoricalTables,
     traits::{KeyValueStoreIterable, KeyValueStoreRead},
 };
 
@@ -15,7 +16,20 @@ where
     HistoryChangeKey<Self::Key>: TableKey,
     HistoryIndexKey<Self::Key>: TableKey,
 {
-    const NAME: VersionedKVName;
+    /// The table names of the historical database the schema is stored in.
+    type HistoricalTableName: HistoricalTables;
+    /// The table of the schema's historical changes (see [`HistoryChangeTable`]).
+    const HISTORY_CHANGE_TABLE: Self::HistoricalTableName;
+    /// The table of the schema's history indices (see [`HistoryIndicesTable`]).
+    const HISTORY_INDEX_TABLE: Self::HistoricalTableName;
+
+    /// The table names of the pending database the schema is persisted in.
+    type PendingTableName: TableNameTrait;
+    /// The table of the schema's pending snapshots.
+    const PENDING_SNAPSHOT_TABLE: Self::PendingTableName;
+    /// The table of the schema's pending write-ahead log.
+    const PENDING_WAL_TABLE: Self::PendingTableName;
+
     type Key: TableKey + ToOwned<Owned = Self::Key> + Clone + Hash;
     type Value: TableValue + ToOwned<Owned = Self::Value> + Clone + Eq + Encode + Decode;
 }
@@ -33,8 +47,8 @@ impl EncodingOrderedKey for Box<[u8]> {}
 pub struct HistoryChangeTable<T: VersionedKeyValueSchema>(T);
 
 impl<T: VersionedKeyValueSchema> TableSchema for HistoryChangeTable<T> {
-    type TableName = HistoricalTableName;
-    const NAME: HistoricalTableName = HistoricalTableName::HistoryChange(T::NAME);
+    type TableName = T::HistoricalTableName;
+    const NAME: T::HistoricalTableName = T::HISTORY_CHANGE_TABLE;
     type Key = HistoryChangeKey<T::Key>;
     type Value = T::Value;
 }
@@ -43,8 +57,8 @@ impl<T: VersionedKeyValueSchema> TableSchema for HistoryChangeTable<T> {
 pub struct HistoryIndicesTable<T: VersionedKeyValueSchema>(T);
 
 impl<T: VersionedKeyValueSchema> TableSchema for HistoryIndicesTable<T> {
-    type TableName = HistoricalTableName;
-    const NAME: HistoricalTableName = HistoricalTableName::HistoryIndex(T::NAME);
+    type TableName = T::HistoricalTableName;
+    const NAME: T::HistoricalTableName = T::HISTORY_INDEX_TABLE;
     type Key = HistoryIndexKey<T::Key>;
     type Value = HistoryIndices<T::Value>;
 }

@@ -57,17 +57,18 @@ use std::{
 use amt::AmtParams;
 use nonempty::NonEmpty;
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName, ReadableRangeSchema};
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, TableSchema,
-        WriteSchemaTrait,
+        DatabaseTrait, TableRead, TableSchema, WriteSchemaTrait,
     },
-    errors::{DecResult, DecodeError, Result, SnapshotSyncError},
+    errors::{DecResult, DecodeError},
     lvmt::types::{AllocationKeyInfo, KEY_SLOT_SIZE},
+    lvmt::{Result, SnapshotSyncError},
     middlewares::{
         confirm_ids_to_history, confirm_maps_at_heights_to_history, confirm_maps_to_history,
-        CommitID, KeyValueStoreBulks, ReadableRangeSchema,
+        CommitID, KeyValueStoreBulks,
     },
     traits::{KeyValueStoreBulksTrait, KeyValueStoreRead},
     StorageError,
@@ -168,9 +169,7 @@ thread_local! {
 fn stop_point(_n: u8) -> Result<()> {
     #[cfg(test)]
     if STOP_AFTER_WRITE.with(|s| s.get()) == Some(_n) {
-        return Err(StorageError::DbInitError(format!(
-            "stopped after write {_n}"
-        )));
+        return Err(StorageError::DbInitError(format!("stopped after write {_n}")).into());
     }
     Ok(())
 }
@@ -181,7 +180,7 @@ const CHILD_SLOT: usize = 5;
 /// Deepest allocation: the AMT node id `amt id ‖ leaf` has at most 16 words.
 const MAX_ALLOCATION_DEPTH: u8 = 15;
 
-fn invalid(what: &'static str) -> StorageError {
+fn invalid(what: &'static str) -> super::LvmtError {
     SnapshotSyncError::Invalid(what).into()
 }
 
@@ -584,7 +583,7 @@ impl ImportSession {
         };
         let local_amt = |id: &AmtId| -> Result<Option<CurvePointWithVersion>> {
             match &local_amts {
-                Some(view) => view.get(id),
+                Some(view) => Ok(view.get(id)?),
                 None => Ok(None),
             }
         };
@@ -839,7 +838,7 @@ impl ImportSession {
             ids.push((height, n));
         }
         for (h, c) in &ids {
-            confirm_ids_to_history::<D>(
+            confirm_ids_to_history::<_, D>(
                 historical_db.clone(),
                 *h,
                 &NonEmpty::new(*c),

@@ -66,7 +66,7 @@ pub fn key_digest(key: &[u8]) -> H256 {
             return H256::from_slice(&digest[..32]);
         }
     }
-    crate::utils::hash::blake2s(key)
+    crate::lvmt::hash::blake2s(key)
 }
 
 /// In tests, a key `TEST_DIGEST_PREFIX ‖ d (32 bytes) ‖ any` has digest `d`, so tests

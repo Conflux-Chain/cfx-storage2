@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 
 use crate::{
-    backends::{DatabaseTrait, PendingTableName, TableReader},
+    backends::{DatabaseTrait, TableReader},
     errors::Result,
     middlewares::{CommitID, HistoryNumber, KeyValueStoreBulks},
     traits::{
@@ -26,7 +26,7 @@ use crate::types::ValueEntry;
 use std::collections::BTreeMap;
 
 /// Enum explicitly distinguishing between view types
-pub enum SnapshotView<'a, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+pub enum SnapshotView<'a, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> {
     /// Pending view can be any pending version
     Pending(PendingSnapshot<'a, 'db, T, P>),
     /// Historical view can be any historical version
@@ -34,13 +34,17 @@ pub enum SnapshotView<'a, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<Pend
 }
 
 /// Pending view contains unconfirmed updates combined with the latest historical snapshot (if the latest historical snapshot exists)
-pub struct PendingSnapshot<'a, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
-{
+pub struct PendingSnapshot<
+    'a,
+    'db,
+    T: VersionedKeyValueSchema,
+    P: DatabaseTrait<T::PendingTableName>,
+> {
     pending: PendingUpdates<'a, T, P>,
     latest: Option<LatestHistoricalSnapshot<'db, T>>,
 }
 
-struct PendingUpdates<'a, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+struct PendingUpdates<'a, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> {
     commit_id: CommitID,
     inner: &'a VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
 }
@@ -65,7 +69,7 @@ pub struct PreviousHistoricalSnapshot<'db, T: VersionedKeyValueSchema> {
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     KeyValueStoreIterable<T::Key, T::Value> for SnapshotView<'_, '_, T, P>
 {
     fn iter(&self) -> Result<impl Iterator<Item = (T::Key, T::Value)>> {
@@ -117,7 +121,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<T, P: DatabaseTrait<PendingTableName>> SnapshotView<'_, '_, T, P>
+impl<T, P: DatabaseTrait<T::PendingTableName>> SnapshotView<'_, '_, T, P>
 where
     T: VersionedKeyValueSchema,
     T::Key: EncodingOrderedKey,
@@ -222,7 +226,7 @@ impl<T: VersionedKeyValueSchema> KeyValueStoreRead<T::Key, T::Value> for Histori
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     KeyValueStoreRead<T::Key, T::Value> for PendingSnapshot<'_, '_, T, P>
 {
     fn get(&self, key: &T::Key) -> Result<Option<T::Value>> {
@@ -241,7 +245,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     KeyValueStoreRead<T::Key, T::Value> for SnapshotView<'_, '_, T, P>
 {
     fn get(&self, key: &T::Key) -> Result<Option<T::Value>> {
@@ -252,7 +256,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     KeyValueStoreRead<T::Key, T::Value> for Option<SnapshotView<'_, '_, T, P>>
 {
     fn get(&self, key: &T::Key) -> Result<Option<T::Value>> {
@@ -264,8 +268,9 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
-    KeyValueStoreManager<T::Key, T::Value, CommitID, P> for VersionedStore<'_, 'db, T, P>
+impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
+    KeyValueStoreManager<T::Key, T::Value, CommitID, T::PendingTableName, P>
+    for VersionedStore<'_, 'db, T, P>
 {
     type Store<'a> = SnapshotView<'a, 'db, T, P> where Self: 'a;
     fn get_versioned_store<'s>(
@@ -389,7 +394,9 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
 }
 
 // Helper methods used in trait implementations
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedStore<'_, '_, T, P> {
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
+    VersionedStore<'_, '_, T, P>
+{
     fn iter_historical_changes_one_range(
         &self,
         mut accept: impl FnMut(&CommitID, &T::Key, Option<&T::Value>) -> NeedNext,
@@ -512,7 +519,7 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedSt
 }
 
 // Read-only methods for VersionedStoreReader
-impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     VersionedStoreReader<'_, 'db, T, P>
 {
     pub fn get_versioned_store<'s>(
@@ -630,7 +637,7 @@ impl<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
 }
 
 // Helper methods for VersionedStoreReader
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     VersionedStoreReader<'_, '_, T, P>
 {
     fn iter_historical_changes_one_range(

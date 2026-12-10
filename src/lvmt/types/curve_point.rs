@@ -8,7 +8,7 @@ use ethereum_types::H256;
 use crate::{
     backends::serde::{Decode, Encode},
     errors::{DecResult, DecodeError},
-    utils::hash::blake2s,
+    lvmt::hash::blake2s,
 };
 
 use super::super::crypto::{CanonicalDeserialize, CanonicalSerialize, CurveGroup, G1Aff, G1};

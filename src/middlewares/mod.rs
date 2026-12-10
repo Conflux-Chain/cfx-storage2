@@ -4,6 +4,8 @@ pub mod commit_id_schema;
 #[cfg(not(fuzzing))]
 mod commit_id_schema;
 mod key_value_store_bulks;
+#[cfg(any(test, fuzzing))]
+pub mod test_tables;
 
 #[cfg(fuzzing)]
 pub mod versioned_flat_key_value;
@@ -13,7 +15,7 @@ mod versioned_flat_key_value;
 
 pub use commit_id_schema::{
     height_to_history_number, history_number_to_height, readable_range_containing, CommitID,
-    CommitIDSchema, HistoryNumber, HistoryNumberSchema, ReadableRangeSchema,
+    CommitIDSchema, HistoricalTables, HistoryNumber, HistoryNumberSchema, ReadableRangeSchema,
 };
 pub use key_value_store_bulks::{ChangeKey, KeyValueStoreBulks};
 pub use versioned_flat_key_value::{

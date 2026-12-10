@@ -2,6 +2,7 @@ mod amt_change_manager;
 mod auth_changes;
 mod checkpoint;
 pub mod crypto;
+mod errors;
 
 #[cfg(fuzzing)]
 pub mod example;
@@ -11,6 +12,7 @@ mod example;
 
 mod export_reader;
 mod gc;
+pub(crate) mod hash;
 mod mmr;
 mod proof;
 mod snapshot;
@@ -19,6 +21,7 @@ mod snapshot_import;
 mod snapshot_sync;
 mod state_root;
 mod storage;
+pub mod table_name;
 pub mod table_schema;
 #[cfg(any(test, fuzzing))]
 pub mod tests;
@@ -26,6 +29,7 @@ mod truncate;
 pub mod types;
 
 pub use checkpoint::ProofConfig;
+pub use errors::{LvmtError, Result, SnapshotSyncError};
 pub use example::{LvmtStorage, PendingCleanup, PendingSnapshot};
 pub use export_reader::HistoricalReader;
 #[cfg(feature = "test-hooks")]

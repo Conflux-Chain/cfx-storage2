@@ -21,13 +21,14 @@
 //! While building it, the item hashes of every anchor commit are held in memory
 //! (32 bytes per item); the plan itself keeps one `AuthChangeKey` per used node.
 
+use crate::lvmt::table_name::PendingTableName;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ethereum_types::H256;
 
 use crate::{
-    backends::{serde::Encode, DatabaseTrait, PendingTableName},
-    errors::{Result, SnapshotSyncError},
+    backends::{serde::Encode, DatabaseTrait},
+    lvmt::{Result, SnapshotSyncError},
     middlewares::{height_to_history_number, CommitID},
     StorageError,
 };
@@ -189,7 +190,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
 
         if let Some((_, base_height)) = base {
             let positions = MmrProof::sibling_positions(height, base_height)
-                .ok_or_else(|| StorageError::from(SnapshotSyncError::BaseNotAncestor))?;
+                .ok_or(SnapshotSyncError::BaseNotAncestor)?;
             for (level, index) in positions {
                 mmr_nodes.insert((level, index), self.mmr_node(commit, level, index)?);
             }
@@ -364,7 +365,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
                 let node = &nodes[&key];
                 if node.is_leaf() {
                     if !node.hashes().contains(item) {
-                        return Err(inconsistent("an item missing from its anchor tree"));
+                        return Err(inconsistent("an item missing from its anchor tree").into());
                     }
                     break;
                 }

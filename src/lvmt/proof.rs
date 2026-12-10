@@ -22,6 +22,7 @@
 //! the auth-change tree of its commit `c`; if `c ≠ Q`, also `c`'s state root
 //! parts and an MMR proof that `c`'s state root is accumulated in `Q`'s `hroot`.
 
+use crate::lvmt::table_name::PendingTableName;
 use amt::{pack_slots, AmtParams, AmtProofError, Proof};
 use ethereum_types::H256;
 
@@ -36,11 +37,9 @@ use super::{
         CurvePointWithVersion, LvmtValue, KEY_SLOT_SIZE, SLOT_SIZE,
     },
 };
+use crate::lvmt::LvmtError;
 use crate::{
-    backends::{DatabaseTrait, PendingTableName},
-    errors::Result,
-    middlewares::CommitID,
-    traits::KeyValueStoreRead,
+    backends::DatabaseTrait, lvmt::Result, middlewares::CommitID, traits::KeyValueStoreRead,
     StorageError,
 };
 
@@ -400,7 +399,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
             .expect("a historical commit exists");
         let tip = reader.get_history_number_by_commit_id(tip)?;
         if tip - q > self.proof_config().history_depth {
-            return Err(StorageError::ProofUnavailable(format!(
+            return Err(LvmtError::ProofUnavailable(format!(
                 "{commit:?} is {} commits below the historical tip, beyond the history depth {}",
                 tip - q,
                 self.proof_config().history_depth
@@ -477,7 +476,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'_, '_, P> {
     /// The path of `item` in the auth-change tree of `commit`.
     pub fn prove_auth_change(&self, commit: CommitID, item: &H256) -> Result<AuthChangeProof> {
         let missing = || {
-            StorageError::ProofUnavailable(format!(
+            LvmtError::ProofUnavailable(format!(
                 "item {item:?} is not in the auth-change tree of {commit:?}"
             ))
         };

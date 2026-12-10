@@ -7,8 +7,10 @@ use ethereum_types::H256;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::{gen_novel_commit_id, u64_to_boxed_u8, AMT};
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
+use crate::lvmt::LvmtError;
 use crate::{
-    backends::{impls::kvdb_rocksdb::WrappedRocksDb, HistoricalTableName, PendingTableName},
+    backends::impls::kvdb_rocksdb::WrappedRocksDb,
     lvmt::{
         checkpoint::ProofConfig,
         example::LvmtStorage,
@@ -16,7 +18,6 @@ use crate::{
         types::{LvmtValue, TEST_DIGEST_PREFIX},
     },
     middlewares::{clear_dir, clear_dir_then_create, get_rng_for_test, CommitID},
-    StorageError,
 };
 
 type Db = LvmtStorage<WrappedRocksDb<HistoricalTableName>, WrappedRocksDb<PendingTableName>>;
@@ -152,7 +153,7 @@ fn test_lvmt_value_proofs() {
     let reader = db.as_reader().unwrap();
     assert!(matches!(
         reader.get_with_proof(chain[4], &deep[0], &AMT),
-        Err(StorageError::ProofUnavailable(_))
+        Err(LvmtError::ProofUnavailable(_))
     ));
     drop(reader);
 

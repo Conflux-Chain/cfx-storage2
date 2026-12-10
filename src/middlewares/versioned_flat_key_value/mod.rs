@@ -51,10 +51,8 @@ use super::commit_id_schema::{
     readable_range_containing, HistoryNumberSchema, ReadableRangeSchema,
 };
 use super::ChangeKey;
-use super::CommitIDSchema;
-use crate::backends::{
-    DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, TableReader, WriteSchemaTrait,
-};
+use super::{CommitIDSchema, HistoricalTables};
+use crate::backends::{DatabaseTrait, TableRead, TableReader, WriteSchemaTrait};
 use crate::errors::Result;
 use crate::middlewares::commit_id_schema::{height_to_history_number, history_number_to_height};
 use crate::middlewares::{CommitID, HistoryNumber, KeyValueStoreBulks};
@@ -95,14 +93,14 @@ pub struct VersionedStore<
     'cache,
     'db,
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 > {
     pending_part: &'cache mut VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
     history_index_table: TableReader<'db, HistoryIndicesTable<T>>,
-    commit_id_table: TableReader<'db, CommitIDSchema>,
-    history_number_table: TableReader<'db, HistoryNumberSchema>,
+    commit_id_table: TableReader<'db, CommitIDSchema<T::HistoricalTableName>>,
+    history_number_table: TableReader<'db, HistoryNumberSchema<T::HistoricalTableName>>,
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
-    readable_range_table: TableReader<'db, ReadableRangeSchema>,
+    readable_range_table: TableReader<'db, ReadableRangeSchema<T::HistoricalTableName>>,
 }
 
 /// Read-only variant of [`VersionedStore`] that holds a shared reference to the pending part.
@@ -112,14 +110,14 @@ pub struct VersionedStoreReader<
     'cache,
     'db,
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 > {
     pending_part: PendingPartRef<'cache, T, P>,
     history_index_table: TableReader<'db, HistoryIndicesTable<T>>,
-    commit_id_table: TableReader<'db, CommitIDSchema>,
-    history_number_table: TableReader<'db, HistoryNumberSchema>,
+    commit_id_table: TableReader<'db, CommitIDSchema<T::HistoricalTableName>>,
+    history_number_table: TableReader<'db, HistoryNumberSchema<T::HistoricalTableName>>,
     change_history_table: KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
-    readable_range_table: TableReader<'db, ReadableRangeSchema>,
+    readable_range_table: TableReader<'db, ReadableRangeSchema<T::HistoricalTableName>>,
 }
 
 /// The pending part a [`VersionedStoreReader`] reads: the store's, or none, for
@@ -128,12 +126,12 @@ pub struct VersionedStoreReader<
 /// pending, the historical tip is the one given, and every historical read
 /// takes the lookup of a previous version, which is right at any historical
 /// commit, also while the tip moves up.
-enum PendingPartRef<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+enum PendingPartRef<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> {
     Shared(&'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>),
     Without { tip: Option<(CommitID, u64)> },
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> Clone
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> Clone
     for PendingPartRef<'_, T, P>
 {
     fn clone(&self) -> Self {
@@ -141,12 +139,12 @@ impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> Clone
     }
 }
 
-impl<T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>> Copy
+impl<T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>> Copy
     for PendingPartRef<'_, T, P>
 {
 }
 
-impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     PendingPartRef<'cache, T, P>
 {
     fn shared(&self) -> Option<&'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>> {
@@ -194,7 +192,7 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     }
 }
 
-impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     VersionedStore<'cache, 'db, T, P>
 {
     pub fn is_in_historical_part(&self, commit: &CommitID) -> Result<bool> {
@@ -296,15 +294,15 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
             .make_pivot(commit_id, pending_write_schema)?)
     }
 
-    pub fn new<D: DatabaseTrait<HistoricalTableName>>(
+    pub fn new<D: DatabaseTrait<T::HistoricalTableName>>(
         db: Arc<D>,
         pending_part: &'cache mut VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
     ) -> Result<Self> {
         let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
-        let commit_id_table = db.view::<CommitIDSchema>()?;
-        let history_number_table = db.view::<HistoryNumberSchema>()?;
+        let commit_id_table = db.view::<CommitIDSchema<T::HistoricalTableName>>()?;
+        let history_number_table = db.view::<HistoryNumberSchema<T::HistoricalTableName>>()?;
         let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
-        let readable_range_table = db.view::<ReadableRangeSchema>()?;
+        let readable_range_table = db.view::<ReadableRangeSchema<T::HistoricalTableName>>()?;
 
         let versioned_store = VersionedStore {
             pending_part,
@@ -381,7 +379,7 @@ impl<'cache, 'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>
     }
 }
 
-impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
+impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
     VersionedStoreReader<'cache, '_, T, P>
 {
     /// The latest historical commit (the parent of the pending root), if any.
@@ -541,15 +539,15 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
         Ok(self.pending_part.checkout_current(commit)?)
     }
 
-    pub fn new<D: DatabaseTrait<HistoricalTableName>>(
+    pub fn new<D: DatabaseTrait<T::HistoricalTableName>>(
         db: Arc<D>,
         pending_part: &'cache VersionedMap<PendingKeyValueConfig<T, CommitID>, P>,
     ) -> Result<Self> {
         let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
-        let commit_id_table = db.view::<CommitIDSchema>()?;
-        let history_number_table = db.view::<HistoryNumberSchema>()?;
+        let commit_id_table = db.view::<CommitIDSchema<T::HistoricalTableName>>()?;
+        let history_number_table = db.view::<HistoryNumberSchema<T::HistoricalTableName>>()?;
         let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
-        let readable_range_table = db.view::<ReadableRangeSchema>()?;
+        let readable_range_table = db.view::<ReadableRangeSchema<T::HistoricalTableName>>()?;
 
         Ok(VersionedStoreReader {
             pending_part: PendingPartRef::Shared(pending_part),
@@ -565,17 +563,17 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
     /// part: no commit is pending, the historical tip is `tip` (see
     /// [`historical_tip`]), and reads at a historical commit do not depend on
     /// it, so commits and confirmations may go on while the reader is used.
-    pub fn without_pending_part<D: DatabaseTrait<HistoricalTableName>>(
+    pub fn without_pending_part<D: DatabaseTrait<T::HistoricalTableName>>(
         db: Arc<D>,
         tip: Option<(CommitID, u64)>,
     ) -> Result<Self> {
         Ok(VersionedStoreReader {
             pending_part: PendingPartRef::Without { tip },
             history_index_table: db.view::<HistoryIndicesTable<T>>()?,
-            commit_id_table: db.view::<CommitIDSchema>()?,
-            history_number_table: db.view::<HistoryNumberSchema>()?,
+            commit_id_table: db.view::<CommitIDSchema<T::HistoricalTableName>>()?,
+            history_number_table: db.view::<HistoryNumberSchema<T::HistoricalTableName>>()?,
             change_history_table: KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?),
-            readable_range_table: db.view::<ReadableRangeSchema>()?,
+            readable_range_table: db.view::<ReadableRangeSchema<T::HistoricalTableName>>()?,
         })
     }
 
@@ -645,9 +643,9 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>
 // - If the latest record does not exists, then there is no record for this key.
 // Therefore, there is no need to view previous records.
 //
-// While an import is written above the historical tip (see the LVMT snapshot
-// sync), the latest record of a key it wrote has versions above the tip: then
-// the value is found as for a previous version.
+// While an import is written above the historical tip (see
+// `confirm_maps_at_heights_to_history`), the latest record of a key it wrote
+// has versions above the tip: then the value is found as for a previous version.
 fn get_versioned_key_latest<'db, T: VersionedKeyValueSchema>(
     latest_version_number: HistoryNumber,
     key: &T::Key,
@@ -772,10 +770,10 @@ fn get_versioned_key_previous_with_version<'db, T: VersionedKeyValueSchema>(
 
 /// The latest historical commit and its height, read from the historical db:
 /// the parent of the pending root, which the pending part also knows.
-pub fn historical_tip<D: DatabaseTrait<HistoricalTableName>>(
+pub fn historical_tip<H: HistoricalTables, D: DatabaseTrait<H>>(
     db: &Arc<D>,
 ) -> Result<Option<(CommitID, u64)>> {
-    let table = db.view::<HistoryNumberSchema>()?;
+    let table = db.view::<HistoryNumberSchema<H>>()?;
     let last = table.iter_rev_from_end()?.next().transpose()?;
     Ok(last.map(|(n, c)| (c.into_owned(), history_number_to_height(n.into_owned()))))
 }
@@ -787,10 +785,10 @@ pub fn historical_tip<D: DatabaseTrait<HistoricalTableName>>(
 /// Returns `Ok(None)` if `key` was never written up to `commit`, and
 /// `Err(CommitIDNotFound)` if `commit` is unknown.
 #[allow(clippy::too_many_arguments)]
-fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+fn get_last_modified<'db, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>(
     pending_part: PendingPartRef<'_, T, P>,
-    commit_id_table: &TableReader<'db, CommitIDSchema>,
-    history_number_table: &TableReader<'db, HistoryNumberSchema>,
+    commit_id_table: &TableReader<'db, CommitIDSchema<T::HistoricalTableName>>,
+    history_number_table: &TableReader<'db, HistoryNumberSchema<T::HistoricalTableName>>,
     history_index_table: &TableReader<'db, HistoryIndicesTable<T>>,
     change_history_table: &KeyValueStoreBulks<'db, HistoryChangeTable<T>>,
     commit: &CommitID,
@@ -980,8 +978,8 @@ fn iter_history<'db, T: VersionedKeyValueSchema>(
 /// To ensure atomicity when writing to multiple schemas, see the main documentation
 /// on [`VersionedStore`].
 pub fn confirmed_pending_to_history<
-    D: DatabaseTrait<HistoricalTableName>,
-    P: DatabaseTrait<PendingTableName>,
+    D: DatabaseTrait<T::HistoricalTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
     T: VersionedKeyValueSchema,
 >(
     historical_db: Arc<D>,
@@ -994,7 +992,7 @@ pub fn confirmed_pending_to_history<
         pending_part.change_root(new_root_commit_id, pending_write_schema)?;
 
     if let Some(confirmed_path) = maybe_confirmed_path {
-        confirm_ids_to_history::<D>(
+        confirm_ids_to_history::<_, D>(
             historical_db.clone(),
             confirmed_path.start_height,
             &confirmed_path.commit_ids,
@@ -1013,7 +1011,7 @@ pub fn confirmed_pending_to_history<
 }
 
 pub fn confirm_maps_to_history<
-    D: DatabaseTrait<HistoricalTableName>,
+    D: DatabaseTrait<T::HistoricalTableName>,
     T: VersionedKeyValueSchema,
 >(
     db: Arc<D>,
@@ -1034,7 +1032,7 @@ pub fn confirm_maps_to_history<
 /// Like [`confirm_maps_to_history`], but each map at a given height, the heights
 /// increasing and not necessarily consecutive. Heights in between get no change.
 pub fn confirm_maps_at_heights_to_history<
-    D: DatabaseTrait<HistoricalTableName>,
+    D: DatabaseTrait<T::HistoricalTableName>,
     T: VersionedKeyValueSchema,
 >(
     db: Arc<D>,
@@ -1088,9 +1086,12 @@ pub fn confirm_maps_at_heights_to_history<
 /// `from` is a key encoding no greater than any key of the schema.
 ///
 /// The keys to rewrite are found from the change rows, so `T` must never store
-/// a deletion (the change table keeps no row for one), as the LVMT schemas.
+/// a deletion (the change table keeps no row for one).
 /// Costs time linear in the changes removed and the index records rewritten.
-pub fn truncate_history_from<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyValueSchema>(
+pub fn truncate_history_from<
+    D: DatabaseTrait<T::HistoricalTableName>,
+    T: VersionedKeyValueSchema,
+>(
     db: Arc<D>,
     first: HistoryNumber,
     from: T::Key,
@@ -1197,7 +1198,7 @@ pub fn truncate_history_from<D: DatabaseTrait<HistoricalTableName>, T: Versioned
 /// Returns the history numbers in `[first, floor)` of the versions kept, of
 /// the keys `counts` accepts. Requires that `T` never stores a deletion, as
 /// [`truncate_history_from`].
-pub fn gc_history_below<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyValueSchema>(
+pub fn gc_history_below<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKeyValueSchema>(
     db: Arc<D>,
     first: HistoryNumber,
     floor: HistoryNumber,
@@ -1304,31 +1305,31 @@ pub fn gc_history_below<D: DatabaseTrait<HistoricalTableName>, T: VersionedKeyVa
 
 /// Removes the commit id rows of the historical commits at history number
 /// `first` and above; returns their ids.
-pub fn truncate_ids_from<D: DatabaseTrait<HistoricalTableName>>(
+pub fn truncate_ids_from<H: HistoricalTables, D: DatabaseTrait<H>>(
     db: Arc<D>,
     first: HistoryNumber,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<Vec<CommitID>> {
-    let history_number_table = db.view::<HistoryNumberSchema>()?;
+    let history_number_table = db.view::<HistoryNumberSchema<H>>()?;
     let mut removed = vec![];
     for item in history_number_table.iter(&first)? {
         let (history_number, commit) = item?;
         let (history_number, commit) = (history_number.into_owned(), commit.into_owned());
-        historical_write_schema.write::<HistoryNumberSchema>((Cow::Owned(history_number), None));
-        historical_write_schema.write::<CommitIDSchema>((Cow::Owned(commit), None));
+        historical_write_schema.write::<HistoryNumberSchema<H>>((Cow::Owned(history_number), None));
+        historical_write_schema.write::<CommitIDSchema<H>>((Cow::Owned(commit), None));
         removed.push(commit);
     }
     Ok(removed)
 }
 
-pub fn confirm_ids_to_history<D: DatabaseTrait<HistoricalTableName>>(
+pub fn confirm_ids_to_history<H: HistoricalTables, D: DatabaseTrait<H>>(
     db: Arc<D>,
     to_confirm_start_height: u64,
     to_confirm_ids: &NonEmpty<CommitID>,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<()> {
-    let commit_id_table = db.view::<CommitIDSchema>()?;
-    let history_number_table = db.view::<HistoryNumberSchema>()?;
+    let commit_id_table = db.view::<CommitIDSchema<H>>()?;
+    let history_number_table = db.view::<HistoryNumberSchema<H>>()?;
 
     for (delta_height, confirmed_commit_id) in to_confirm_ids.iter().enumerate() {
         let height = to_confirm_start_height + delta_height as u64;
@@ -1344,13 +1345,13 @@ pub fn confirm_ids_to_history<D: DatabaseTrait<HistoricalTableName>>(
             Cow::Owned(*confirmed_commit_id),
             Some(Cow::Owned(history_number)),
         );
-        historical_write_schema.write::<CommitIDSchema>(commit_id_table_op);
+        historical_write_schema.write::<CommitIDSchema<H>>(commit_id_table_op);
 
         let history_number_table_op = (
             Cow::Owned(history_number),
             Some(Cow::Owned(*confirmed_commit_id)),
         );
-        historical_write_schema.write::<HistoryNumberSchema>(history_number_table_op);
+        historical_write_schema.write::<HistoryNumberSchema<H>>(history_number_table_op);
     }
 
     Ok(())

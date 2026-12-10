@@ -3,7 +3,7 @@ pub mod primitives {
     //!
     //! **Warning**: These functions are low-level building blocks. You should generally
     //! prefer the high-level, encapsulated cleanup functions provided by a concrete
-    //! application (e.g., `lvmt`), unless you are building a new composite application
+    //! store built on the middleware, unless you are building a new composite application
     //! yourself.
 
     use std::sync::Arc;
@@ -13,9 +13,8 @@ pub mod primitives {
     use crate::backends::WriteSchemaTrait;
 
     use super::super::{
-        primitive::delete_wal_by_snapshot_id, DatabaseTrait, PendingKeyValueSchema,
-        PendingTableName, RecoveryError, Result, SnapshotId, SnapshotKey, SnapshotValue,
-        SnapshotsTable, TableRead, WalTable,
+        primitive::delete_wal_by_snapshot_id, DatabaseTrait, PendingKeyValueSchema, RecoveryError,
+        Result, SnapshotId, SnapshotKey, SnapshotValue, SnapshotsTable, TableRead, WalTable,
     };
 
     /// Background GC: deletes the snapshots, with their WALs, that recovery no longer
@@ -32,7 +31,7 @@ pub mod primitives {
     /// Note:
     /// - Does not commit. The upper layer is responsible for a unified commit to ensure atomic consistency across multiple tables.
     /// - Requires durable_height to be provided by the historical part, representing a "fully persisted and safe" height.
-    pub fn gc_until_height<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+    pub fn gc_until_height<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
         db: &Arc<P>,
         write_schema: &P::WriteSchema,
         durable_height: u64,
@@ -40,7 +39,7 @@ pub mod primitives {
     ) -> Result<Option<u64>> {
         info!(
             "Starting background GC for pending schema {:?}. Cleaning up versions from height={} to durable_height={}.",
-            S::KV_NAME,
+            Into::<&'static str>::into(S::WAL_TABLE),
             from_height,
             durable_height
         );
@@ -96,7 +95,7 @@ pub mod primitives {
 
         info!(
             "Finished background GC for schema {:?}. Deleted {} old snapshots, kept the one at height {}.",
-            S::KV_NAME,
+            Into::<&'static str>::into(S::WAL_TABLE),
             to_delete.len(),
             kept_height,
         );
@@ -110,11 +109,12 @@ mod tests {
     use super::super::{
         format::{SnapshotsTable, WalTable},
         test_util::{setup_db_with_snapshots_and_wals, TestSchema},
-        DatabaseTrait, ModificationId, PendingTableName, SnapshotId, TableSchema, WalKey,
-        WalKeySpecificPart, WalValue, WrappedInMemoryDb, WriteSchemaTrait,
+        DatabaseTrait, ModificationId, SnapshotId, TableSchema, WalKey, WalKeySpecificPart,
+        WalValue, WrappedInMemoryDb, WriteSchemaTrait,
     };
     use super::primitives::*;
     use crate::backends::serde::Decode;
+    use crate::middlewares::test_tables::TestPendingTable;
     use ethereum_types::H256;
     use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
@@ -136,8 +136,8 @@ mod tests {
         expected_kept_height: Option<u64>,
     ) {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         // Populate the DB with our test data.
         setup_db_with_snapshots_and_wals(&db, TEST_DATA);
@@ -231,9 +231,9 @@ mod tests {
     fn test_gc_deletes_the_wal_of_a_snapshot_never_written() {
         // Snapshot ID 2 has WAL records but its snapshot was never written (see
         // `DeferredSnapshot`), and ID 4 is the latest, with records only.
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
         setup_db_with_snapshots_and_wals(&db, &[(10, 1, 2, 1), (30, 3, 1, 1)]);
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         for (snapshot_id, count) in [(2, 3), (4, 2)] {
             for i in 0..count {
                 write_schema.write::<WalTable<TestSchema>>((
@@ -252,7 +252,7 @@ mod tests {
         }
         db.commit(write_schema).unwrap();
 
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let kept = gc_until_height::<TestSchema, _>(&db, &write_schema, 35, 0).unwrap();
         assert_eq!(kept, Some(30));
         let mut deleted_wals = HashMap::new();

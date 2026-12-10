@@ -1,5 +1,5 @@
 use super::{
-    super::{Decode, Encode, PendingKeyValueSchema, PendingTableName, TableSchema},
+    super::{Decode, Encode, PendingKeyValueSchema, TableSchema},
     snapshot_key::SnapshotKey,
     snapshot_value::SnapshotValue,
     wal_key::WalKey,
@@ -13,8 +13,8 @@ impl<S: PendingKeyValueSchema> TableSchema for SnapshotsTable<S>
 where
     SnapshotValue<S>: Encode + Decode + ToOwned<Owned = SnapshotValue<S>>,
 {
-    type TableName = PendingTableName;
-    const NAME: PendingTableName = PendingTableName::Snapshots(S::KV_NAME);
+    type TableName = S::TableName;
+    const NAME: S::TableName = S::SNAPSHOT_TABLE;
     type Key = SnapshotKey<S>;
     type Value = SnapshotValue<S>;
 }
@@ -23,8 +23,8 @@ where
 pub struct WalTable<S: PendingKeyValueSchema>(S);
 
 impl<S: PendingKeyValueSchema> TableSchema for WalTable<S> {
-    type TableName = PendingTableName;
-    const NAME: PendingTableName = PendingTableName::Wal(S::KV_NAME);
+    type TableName = S::TableName;
+    const NAME: S::TableName = S::WAL_TABLE;
     type Key = WalKey<S>;
     type Value = WalValue<S>;
 }

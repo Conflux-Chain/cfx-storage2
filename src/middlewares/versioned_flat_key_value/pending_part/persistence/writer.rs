@@ -16,7 +16,7 @@ use super::{
 
 /// Logs the addition of a new root node to the WAL.
 pub fn log_add_root<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
     modifications: &RecoverMap<S>,
@@ -32,7 +32,7 @@ pub fn log_add_root<S: PendingKeyValueSchema>(
 
 /// Logs the addition of a non-root node to the WAL.
 pub fn log_add_non_root_node<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
     parent_commit_id: S::CommitId,
@@ -58,7 +58,7 @@ pub fn log_add_non_root_node<S: PendingKeyValueSchema>(
 ///
 /// **IMPORTANT**: The parameter `tree` should be obtained after executing this change_root operation.
 pub fn log_change_root<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     new_root_cid: S::CommitId,
     tree: &Tree<S>,
@@ -75,7 +75,7 @@ pub fn log_change_root<S: PendingKeyValueSchema>(
 ///
 /// **IMPORTANT**: The parameter `tree` should be obtained after executing this change_root operation.
 pub fn log_change_root_deferring_snapshot<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     new_root_cid: S::CommitId,
     tree: &Tree<S>,
@@ -125,14 +125,14 @@ impl<S: PendingKeyValueSchema> DeferredSnapshot<S> {
     }
 
     /// Adds the snapshot to `write_schema`. Does not commit.
-    pub fn write(self, write_schema: &impl WriteSchemaTrait<super::PendingTableName>) {
+    pub fn write(self, write_schema: &impl WriteSchemaTrait<S::TableName>) {
         write_exported_snapshot(self.snapshot, self.snapshot_id, write_schema);
     }
 }
 
 /// Logs a `make_pivot` operation to the WAL.
 pub fn log_make_pivot<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
 ) {
@@ -146,7 +146,7 @@ pub fn log_make_pivot<S: PendingKeyValueSchema>(
 
 /// Logs a `discard` operation to the WAL.
 pub fn log_discard<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
 ) {
@@ -164,7 +164,7 @@ pub fn log_discard<S: PendingKeyValueSchema>(
 ///
 /// This consists of a "meta" record and a series of "map" records for modifications.
 fn log_add_node_internal<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
     parent_commit_id: Option<S::CommitId>,
@@ -206,7 +206,7 @@ fn log_add_node_internal<S: PendingKeyValueSchema>(
 
 /// A generalized helper to log simple, single-record "meta" operations.
 fn log_single_record_operation<S: PendingKeyValueSchema>(
-    write_schema: &impl WriteSchemaTrait<super::PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
     tracker: &mut PersistenceTracker,
     commit_id: S::CommitId,
     specific_part: WalKeySpecificPart<S>,
@@ -238,17 +238,18 @@ mod tests {
             SnapshotsTable, WalKey, WalKeySpecificPart, WalTable, WalValue,
         },
         test_util::{k, TestSchema},
-        DatabaseTrait, Decode, PendingTableName, PersistenceTracker, RecoverMap, RecoverRecord,
-        TableSchema, ValueEntry, WrappedInMemoryDb,
+        DatabaseTrait, Decode, PersistenceTracker, RecoverMap, RecoverRecord, TableSchema,
+        ValueEntry, WrappedInMemoryDb,
     };
     use super::*;
+    use crate::middlewares::test_tables::TestPendingTable;
     use ethereum_types::H256;
 
     #[test]
     fn test_log_change_root() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         // The last `change_root` before a new snapshot.
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(5),
@@ -403,7 +404,7 @@ mod tests {
 
     #[test]
     fn test_log_change_root_without_snapshot() {
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(5),
             next_modification_id: ModificationId(10),
@@ -443,8 +444,8 @@ mod tests {
     #[test]
     fn test_log_add_root() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(0),
             next_modification_id: ModificationId(0),
@@ -510,8 +511,8 @@ mod tests {
     #[test]
     fn test_log_make_pivot() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(3),
             next_modification_id: ModificationId(8),
@@ -565,8 +566,8 @@ mod tests {
     #[test]
     fn test_log_discard() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(4),
             next_modification_id: ModificationId(0),
@@ -620,8 +621,8 @@ mod tests {
     #[test]
     fn test_log_add_non_root_node() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let mut tracker = PersistenceTracker {
             snapshot_id: SnapshotId(1),
             next_modification_id: ModificationId(5),

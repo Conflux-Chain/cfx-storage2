@@ -12,7 +12,7 @@ pub mod primitives {
     //!
     //! **Warning**: These functions are low-level building blocks. You should generally
     //! prefer the high-level, encapsulated bootstrap functions provided by a concrete
-    //! application (e.g., `lvmt`), unless you are building a new composite application
+    //! store built on the middleware, unless you are building a new composite application
     //! yourself.
 
     use std::sync::Arc;
@@ -21,9 +21,9 @@ pub mod primitives {
 
     use super::{
         super::{
-            DatabaseTrait, ModificationId, PendingKeyValueSchema, PendingTableName,
-            PersistenceTracker, Result, SnapshotId, SnapshotsTable, TableRead, Tree,
-            TreeWithTracker, WalTable, WriteSchemaTrait,
+            DatabaseTrait, ModificationId, PendingKeyValueSchema, PersistenceTracker, Result,
+            SnapshotId, SnapshotsTable, TableRead, Tree, TreeWithTracker, WalTable,
+            WriteSchemaTrait,
         },
         BootstrapError,
     };
@@ -35,7 +35,7 @@ pub mod primitives {
     ///
     /// # TODO
     /// A more efficient implementation could drop and recreate the Column Family.
-    pub fn clear_pending_schema<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+    pub fn clear_pending_schema<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
         db: &Arc<P>,
         write_schema: &P::WriteSchema,
     ) -> Result<()> {
@@ -57,7 +57,7 @@ pub mod primitives {
     ///
     /// This is a low-level primitive used as a precondition for initialization.
     /// See the [module-level documentation](self) for usage guidelines.
-    pub fn verify_schema_is_empty<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+    pub fn verify_schema_is_empty<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
         db: &Arc<P>,
     ) -> Result<()> {
         let snapshots_view = Arc::new(db.view::<SnapshotsTable<S>>()?);
@@ -80,7 +80,7 @@ pub mod primitives {
     ///
     /// This is a low-level primitive. See the [module-level documentation](self) for usage guidelines.
     pub fn initialize_empty_schema<S: PendingKeyValueSchema>(
-        write_schema: &impl WriteSchemaTrait<PendingTableName>,
+        write_schema: &impl WriteSchemaTrait<S::TableName>,
         parent_of_root: Option<S::CommitId>,
         height_of_root: u64,
     ) -> TreeWithTracker<S> {
@@ -109,11 +109,11 @@ mod tests {
             SnapshotsTable, WalKey, WalKeySpecificPart, WalTable, WalValue,
         },
         test_util::TestSchema,
-        DatabaseTrait, Decode, PendingTableName, StorageError, TableSchema, WrappedInMemoryDb,
-        WriteSchemaTrait,
+        DatabaseTrait, Decode, StorageError, TableSchema, WrappedInMemoryDb, WriteSchemaTrait,
     };
     use super::primitives::*;
     use super::*;
+    use crate::middlewares::test_tables::TestPendingTable;
     use core::panic;
     use ethereum_types::H256;
     use std::{borrow::Cow, sync::Arc};
@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn test_verify_schema_is_empty_when_truly_empty() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
 
         // Act & Assert
         let result = verify_schema_is_empty::<TestSchema, _>(&db);
@@ -131,8 +131,8 @@ mod tests {
     #[test]
     fn test_verify_schema_is_empty_when_not_empty() {
         // Arrange
-        let db = Arc::new(WrappedInMemoryDb::<PendingTableName>::empty());
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = Arc::new(WrappedInMemoryDb::<TestPendingTable>::empty());
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
         // Add some data to make it non-empty. No need to make the data valid.
         let wal_key = WalKey::<TestSchema> {
@@ -162,8 +162,8 @@ mod tests {
     #[test]
     fn test_initialize_empty_schema() {
         // Arrange
-        let db = WrappedInMemoryDb::<PendingTableName>::empty();
-        let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+        let db = WrappedInMemoryDb::<TestPendingTable>::empty();
+        let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
         let parent_of_root = Some(H256::from_low_u64_be(99));
         let height_of_root = 100;
 

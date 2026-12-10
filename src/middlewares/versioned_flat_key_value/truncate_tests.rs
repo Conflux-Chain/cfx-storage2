@@ -14,8 +14,9 @@ use super::{
     confirm_ids_to_history, confirm_maps_to_history, table_schema::VersionedKeyValueSchema,
     truncate_history_from, truncate_ids_from, HistoryChangeTable, HistoryIndicesTable,
 };
+use crate::middlewares::test_tables::TestHistoricalTable;
 use crate::{
-    backends::{DatabaseTrait, HistoricalTableName, TableRead, VersionedKVName, WrappedInMemoryDb},
+    backends::{DatabaseTrait, TableRead, WrappedInMemoryDb},
     middlewares::{CommitID, CommitIDSchema, HistoryNumberSchema},
 };
 
@@ -23,12 +24,12 @@ use crate::{
 struct Schema;
 
 impl VersionedKeyValueSchema for Schema {
-    const NAME: VersionedKVName = VersionedKVName::FlatKV;
+    crate::middlewares::test_tables::test_schema_tables!();
     type Key = u64;
     type Value = u64;
 }
 
-type Db = WrappedInMemoryDb<HistoricalTableName>;
+type Db = WrappedInMemoryDb<TestHistoricalTable>;
 
 /// The changes at `height`, the same on every call: key `k` is written every
 /// `period(k)` heights (from every height to once in 997), so that index chains
@@ -53,7 +54,7 @@ fn commit_id(height: u64, salt: u64) -> CommitID {
 fn write(db: &Arc<Db>, heights: std::ops::Range<u64>, salt: u64) {
     for height in heights {
         let ws = Db::write_schema();
-        confirm_ids_to_history::<Db>(
+        confirm_ids_to_history::<_, Db>(
             db.clone(),
             height,
             &NonEmpty::new(commit_id(height, salt)),
@@ -78,7 +79,7 @@ fn write(db: &Arc<Db>, heights: std::ops::Range<u64>, salt: u64) {
 
 #[allow(clippy::type_complexity)]
 fn tables(db: &Arc<Db>) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
-    fn rows<T: crate::backends::TableSchema<TableName = HistoricalTableName>>(
+    fn rows<T: crate::backends::TableSchema<TableName = TestHistoricalTable>>(
         db: &Arc<Db>,
     ) -> Vec<String> {
         db.view::<T>()
@@ -94,8 +95,8 @@ fn tables(db: &Arc<Db>) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) 
     (
         rows::<HistoryIndicesTable<Schema>>(db),
         rows::<HistoryChangeTable<Schema>>(db),
-        rows::<CommitIDSchema>(db),
-        rows::<HistoryNumberSchema>(db),
+        rows::<CommitIDSchema<TestHistoricalTable>>(db),
+        rows::<HistoryNumberSchema<TestHistoricalTable>>(db),
     )
 }
 
@@ -107,7 +108,7 @@ fn test_truncate_history_matches_a_shorter_history() {
         write(&full, 0..TOP, 0);
         let ws = Db::write_schema();
         truncate_history_from::<Db, Schema>(full.clone(), target + 1, 0, &ws).unwrap();
-        let removed = truncate_ids_from::<Db>(full.clone(), target + 1, &ws).unwrap();
+        let removed = truncate_ids_from::<_, Db>(full.clone(), target + 1, &ws).unwrap();
         full.commit(ws).unwrap();
         assert_eq!(
             removed,
@@ -134,7 +135,9 @@ fn test_truncate_the_whole_history() {
     let ws = Db::write_schema();
     truncate_history_from::<Db, Schema>(db.clone(), 0, 0, &ws).unwrap();
     assert_eq!(
-        truncate_ids_from::<Db>(db.clone(), 0, &ws).unwrap().len(),
+        truncate_ids_from::<_, Db>(db.clone(), 0, &ws)
+            .unwrap()
+            .len(),
         700
     );
     db.commit(ws).unwrap();
@@ -148,7 +151,7 @@ fn test_truncate_history_to_the_tip_changes_nothing() {
     let before = tables(&db);
     let ws = Db::write_schema();
     truncate_history_from::<Db, Schema>(db.clone(), 700, 0, &ws).unwrap();
-    assert!(truncate_ids_from::<Db>(db.clone(), 700, &ws)
+    assert!(truncate_ids_from::<_, Db>(db.clone(), 700, &ws)
         .unwrap()
         .is_empty());
     db.commit(ws).unwrap();

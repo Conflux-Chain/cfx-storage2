@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::Bound;
 
-use crate::backends::{DatabaseTrait, PendingTableName};
+use crate::backends::DatabaseTrait;
 use crate::middlewares::table_schema::EncodingOrderedKey;
 use crate::traits::{IsCompleted, NeedNext};
 use crate::types::ValueEntry;
@@ -22,7 +22,7 @@ use parking_lot::RwLock;
 ///
 /// It represents the "pending" part, where modifications are held in memory (`tree`)
 /// and simultaneously logged to a database for fault tolerance.
-pub struct VersionedMap<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> {
+pub struct VersionedMap<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> {
     /// A marker for the database trait `P`.
     ///
     /// This `VersionedMap` does not directly hold a database handle. Instead,
@@ -46,7 +46,7 @@ pub struct VersionedMap<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableN
     current: RwLock<Option<CurrentMap<S>>>,
 }
 
-impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<S, P> {
+impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P> {
     /// Creates a new `VersionedMap` from a pre-initialized in-memory state.
     ///
     /// This constructor assumes the caller has already prepared the storage and derived the correct
@@ -114,7 +114,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<
 }
 
 // add_node
-impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<S, P> {
+impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P> {
     pub fn add_node(
         &mut self,
         updates: impl IntoIterator<Item = (S::Key, Option<S::Value>)>,
@@ -198,7 +198,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<
 }
 
 // change_root
-impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<S, P> {
+impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P> {
     pub fn get_ancestor_commit_at_height(
         &self,
         ancestor_height: u64,
@@ -304,7 +304,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<
 
 // Helper methods in pending part to support
 // impl KeyValueStoreManager for VersionedStore
-impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<S, P> {
+impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P> {
     pub fn iter_historical_changes(
         &self,
         mut accept: impl FnMut(&S::CommitId, &S::Key, Option<&S::Value>) -> NeedNext,
@@ -385,7 +385,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<
     /// Writes a snapshot of the tree to `db`, a database used only for this, and
     /// times each step. The tree and the persisted state are not changed.
     #[cfg(test)]
-    pub fn time_snapshot<Q: DatabaseTrait<PendingTableName>>(
+    pub fn time_snapshot<Q: DatabaseTrait<S::TableName>>(
         &self,
         db: &Q,
     ) -> crate::errors::Result<super::persistence::SnapshotTiming> {
@@ -474,7 +474,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>> VersionedMap<
     }
 }
 
-impl<S, P: DatabaseTrait<PendingTableName>> VersionedMap<S, P>
+impl<S, P: DatabaseTrait<S::TableName>> VersionedMap<S, P>
 where
     S: PendingKeyValueSchema,
     S::Key: EncodingOrderedKey,
@@ -511,7 +511,8 @@ mod tests {
     use std::sync::Arc;
 
     use crate::{
-        backends::{DatabaseTrait, VersionedKVName, WrappedInMemoryDb},
+        backends::{DatabaseTrait, WrappedInMemoryDb},
+        middlewares::test_tables::TestPendingTable,
         middlewares::versioned_flat_key_value::{
             pending_part::{pending_schema::PendingKeyValueConfig, tree::Tree},
             table_schema::VersionedKeyValueSchema,
@@ -528,7 +529,7 @@ mod tests {
     struct TestSchema;
 
     impl VersionedKeyValueSchema for TestSchema {
-        const NAME: crate::backends::VersionedKVName = VersionedKVName::FlatKV;
+        crate::middlewares::test_tables::test_schema_tables!();
         type Key = u64;
         type Value = u64;
     }
@@ -550,11 +551,11 @@ mod tests {
     }
 
     fn initialize_empty_pending_db() -> (
-        Arc<WrappedInMemoryDb<PendingTableName>>,
+        Arc<WrappedInMemoryDb<TestPendingTable>>,
         TreeWithTracker<TestPendingConfig>,
     ) {
         let pending_db = Arc::new(WrappedInMemoryDb::empty());
-        primitives_verify_schema_is_empty::<TestPendingConfig, WrappedInMemoryDb<PendingTableName>>(&pending_db).unwrap();
+        primitives_verify_schema_is_empty::<TestPendingConfig, WrappedInMemoryDb<TestPendingTable>>(&pending_db).unwrap();
         let write_schema = WrappedInMemoryDb::write_schema();
         let tree_with_tracker =
             primitives_initialize_empty_schema::<TestPendingConfig>(&write_schema, None, 0);
@@ -566,7 +567,7 @@ mod tests {
         rng: &mut StdRng,
     ) -> (
         Tree<TestPendingConfig>,
-        VersionedMap<TestPendingConfig, WrappedInMemoryDb<PendingTableName>>,
+        VersionedMap<TestPendingConfig, WrappedInMemoryDb<TestPendingTable>>,
     ) {
         let (db, tree_with_tracker) = initialize_empty_pending_db();
 
@@ -668,7 +669,7 @@ mod tests {
         let (db, tree_with_tracker) = initialize_empty_pending_db();
 
         let mut forward_only_tree = Tree::<TestPendingConfig>::new(None, 0);
-        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<PendingTableName>> =
+        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<TestPendingTable>> =
             VersionedMap::from_initialized_state(tree_with_tracker);
 
         forward_only_tree.add_root(0, HashMap::new()).unwrap();
@@ -695,7 +696,7 @@ mod tests {
         let (db, tree_with_tracker) = initialize_empty_pending_db();
 
         let mut forward_only_tree = Tree::<TestPendingConfig>::new(None, 0);
-        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<PendingTableName>> =
+        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<TestPendingTable>> =
             VersionedMap::from_initialized_state(tree_with_tracker);
 
         assert_eq!(
@@ -714,7 +715,7 @@ mod tests {
     // Returns the VersionedMap ready for get_versioned_key queries.
     fn build_versioned_map(
         nodes: Vec<(CommitId, Option<CommitId>, Vec<(u64, Option<u64>)>)>,
-    ) -> VersionedMap<TestPendingConfig, WrappedInMemoryDb<PendingTableName>> {
+    ) -> VersionedMap<TestPendingConfig, WrappedInMemoryDb<TestPendingTable>> {
         let (db, tree_with_tracker) = initialize_empty_pending_db();
         let mut versioned_map = VersionedMap::from_initialized_state(tree_with_tracker);
         let write_schema = WrappedInMemoryDb::write_schema();
@@ -739,7 +740,7 @@ mod tests {
     //     5             commit 5: (no modifications)
     //
     fn build_ancestor_cache_test_tree(
-    ) -> VersionedMap<TestPendingConfig, WrappedInMemoryDb<PendingTableName>> {
+    ) -> VersionedMap<TestPendingConfig, WrappedInMemoryDb<TestPendingTable>> {
         build_versioned_map(vec![
             (1, None, vec![(1, Some(100))]),
             (2, Some(1), vec![(2, Some(200)), (3, None)]), // key=3 deleted
@@ -913,7 +914,7 @@ mod tests {
     /// checked-out state returns the same value and modifying commit as the plain
     /// walk from the queried commit to the root.
     fn assert_reads_match_plain_walk(
-        vm: &VersionedMap<TestPendingConfig, WrappedInMemoryDb<PendingTableName>>,
+        vm: &VersionedMap<TestPendingConfig, WrappedInMemoryDb<TestPendingTable>>,
         commits: &[CommitId],
     ) {
         let tree = &vm.tree_with_tracker.tree;
@@ -1092,7 +1093,7 @@ mod tests {
         let (db, tree_with_tracker) = initialize_empty_pending_db();
 
         let mut forward_only_tree = Tree::<TestPendingConfig>::new(None, 0);
-        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<PendingTableName>> =
+        let mut versioned_map: VersionedMap<_, WrappedInMemoryDb<TestPendingTable>> =
             VersionedMap::from_initialized_state(tree_with_tracker);
 
         forward_only_tree.add_root(0, HashMap::new()).unwrap();

@@ -8,11 +8,11 @@ use ethereum_types::H256;
 
 use super::{
     DatabaseTrait, Decode, Encode, FixedLengthEncoded, ModificationId, PendingKeyValueConfig,
-    PendingTableName, SnapshotId, SnapshotKey, SnapshotKeyTreePart, SnapshotMapValue,
-    SnapshotNodeDataType, SnapshotRecordType, SnapshotValue, SnapshotsTable, VersionedKVName,
-    VersionedKeyValueSchema, WalKey, WalKeySpecificPart, WalTable, WalValue, WrappedInMemoryDb,
-    WriteSchemaTrait,
+    SnapshotId, SnapshotKey, SnapshotKeyTreePart, SnapshotMapValue, SnapshotNodeDataType,
+    SnapshotRecordType, SnapshotValue, SnapshotsTable, VersionedKeyValueSchema, WalKey,
+    WalKeySpecificPart, WalTable, WalValue, WrappedInMemoryDb, WriteSchemaTrait,
 };
+use crate::middlewares::test_tables::TestPendingTable;
 
 pub fn test_encode_decode_round_trip<T: Decode + Encode + PartialEq + Debug>(cases: Vec<T>)
 where
@@ -42,7 +42,7 @@ pub fn test_encode_fixed_length<T: FixedLengthEncoded>(cases: Vec<T>) {
 pub struct VersionedKVTestSchema;
 
 impl VersionedKeyValueSchema for VersionedKVTestSchema {
-    const NAME: VersionedKVName = VersionedKVName::FlatKV;
+    crate::middlewares::test_tables::test_schema_tables!();
     type Key = Box<[u8]>;
     type Value = Box<[u8]>;
 }
@@ -71,10 +71,10 @@ pub fn k(bytes: &[u8]) -> Box<[u8]> {
 ///   - `u64`: The number of WAL records to generate for this `snapshot_id`.
 ///   - `u64`: The number of node-related records (e.g., `NodeMeta`) to generate for this snapshot.
 pub fn setup_db_with_snapshots_and_wals(
-    db: &Arc<WrappedInMemoryDb<PendingTableName>>,
+    db: &Arc<WrappedInMemoryDb<TestPendingTable>>,
     snapshots_meta: &[(u64, u64, u64, u64)],
 ) {
-    let write_schema = WrappedInMemoryDb::<PendingTableName>::write_schema();
+    let write_schema = WrappedInMemoryDb::<TestPendingTable>::write_schema();
 
     for &(height, sid, wal_count, nodes_count) in snapshots_meta {
         let snapshot_id = SnapshotId(sid);

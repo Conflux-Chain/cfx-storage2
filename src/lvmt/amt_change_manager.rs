@@ -7,7 +7,7 @@ use super::{
     table_schema::AmtNodes,
     types::{AllocatePosition, AmtId, CurvePoint, CurvePointWithVersion, SLOT_SIZE},
 };
-use crate::{errors::Result, middlewares::table_schema::KeyValueSnapshotRead};
+use crate::{lvmt::Result, middlewares::table_schema::KeyValueSnapshotRead};
 
 // Slot indices recorded here are used directly as amt's slot indices.
 const _: () = assert!(SLOT_SIZE == amt::SLOT_SIZE);

@@ -14,12 +14,13 @@
 //!
 //! [`AmtChangeManager::compute_amt_changes`]: super::amt_change_manager::AmtChangeManager::compute_amt_changes
 
+use crate::lvmt::table_name::HistoricalTableName;
 use std::borrow::Cow;
 
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        HistoricalTableName, TableSchema,
+        TableSchema,
     },
     errors::{DecResult, DecodeError},
     middlewares::HistoryNumber,

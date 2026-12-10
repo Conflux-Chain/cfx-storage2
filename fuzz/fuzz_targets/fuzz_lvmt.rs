@@ -17,7 +17,8 @@ use std::sync::Arc;
 use cfx_storage2::middlewares::versioned_flat_key_value::tests::{MockVersionedStore, CommitIDType, UniqueVec};
 use cfx_storage2::middlewares::CommitID; // H256
 use cfx_storage2::middlewares::table_schema::VersionedKeyValueSchema;
-use cfx_storage2::backends::{VersionedKVName, DatabaseTrait, PendingTableName, HistoricalTableName};
+use cfx_storage2::backends::DatabaseTrait;
+use cfx_storage2::lvmt::table_name::{HistoricalTableName, PendingTableName, VersionedKVName};
 use cfx_storage2::backends::impls::kvdb_rocksdb::WrappedRocksDb;
 use cfx_storage2::traits::KeyValueStoreManager;
 use cfx_storage2::backends::serde::{Encode, Decode};
@@ -142,7 +143,14 @@ type TestValue = u64;
 struct TestSchema;
 
 impl VersionedKeyValueSchema for TestSchema {
-    const NAME: VersionedKVName = VersionedKVName::FlatKV;
+    type HistoricalTableName = HistoricalTableName;
+    const HISTORY_CHANGE_TABLE: HistoricalTableName =
+        HistoricalTableName::HistoryChange(VersionedKVName::FlatKV);
+    const HISTORY_INDEX_TABLE: HistoricalTableName =
+        HistoricalTableName::HistoryIndex(VersionedKVName::FlatKV);
+    type PendingTableName = PendingTableName;
+    const PENDING_SNAPSHOT_TABLE: PendingTableName = PendingTableName::Snapshots(VersionedKVName::FlatKV);
+    const PENDING_WAL_TABLE: PendingTableName = PendingTableName::Wal(VersionedKVName::FlatKV);
     type Key = TestKey;
     type Value = TestValue;
 }
@@ -217,7 +225,7 @@ fn resolve_commit_id<T, P>(
 ) -> (Option<CommitID>, CommitIDType)
 where
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 {
     match spec {
         CommitIDSpec::History(idx) => {
@@ -259,7 +267,7 @@ fn resolve_parent_commit_id<T, P>(
 ) -> Option<CommitID>
 where
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 {
     match spec {
         ParentCommitSpec::Pending(idx) => {
@@ -460,7 +468,7 @@ fuzz_target!(|input: FuzzInput<TestKey, TestValue>| {
                                     }
                                     Err(mock_err) => {
                                         assert_eq!(
-                                            mock_err,
+                                            cfx_storage2::LvmtError::Storage(mock_err),
                                             real_err,
                                             "mock_store.get_versioned_key vs real_store.get mismatch for failure cases"
                                         );

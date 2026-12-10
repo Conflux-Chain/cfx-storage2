@@ -1,27 +1,57 @@
+use std::marker::PhantomData;
+
 use ethereum_types::H256;
 
-use crate::backends::{HistoricalTableName, TableRead, TableSchema};
+use crate::backends::{TableNameTrait, TableRead, TableSchema};
 use crate::errors::Result;
 
 pub type CommitID = H256;
 pub type HistoryNumber = u64;
 
-#[derive(Clone, Copy)]
-pub struct CommitIDSchema;
+/// The tables of a historical database, as named by its user.
+///
+/// The tables below are shared by every versioned key-value schema stored in
+/// the database; each schema names its own change and index tables (see
+/// [`super::table_schema::VersionedKeyValueSchema`]).
+pub trait HistoricalTables: TableNameTrait {
+    /// See [`CommitIDSchema`].
+    const COMMIT_ID: Self;
+    /// See [`HistoryNumberSchema`].
+    const HISTORY_NUMBER: Self;
+    /// See [`ReadableRangeSchema`].
+    const READABLE_RANGE: Self;
+}
 
-impl TableSchema for CommitIDSchema {
-    type TableName = HistoricalTableName;
-    const NAME: HistoricalTableName = HistoricalTableName::CommitID;
+/// `commit id → history number` of the historical commits.
+pub struct CommitIDSchema<H>(PhantomData<H>);
+
+impl<H> Clone for CommitIDSchema<H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<H> Copy for CommitIDSchema<H> {}
+
+impl<H: HistoricalTables> TableSchema for CommitIDSchema<H> {
+    type TableName = H;
+    const NAME: H = H::COMMIT_ID;
     type Key = CommitID;
     type Value = HistoryNumber;
 }
 
-#[derive(Clone, Copy)]
-pub struct HistoryNumberSchema;
+/// `history number → commit id` of the historical commits.
+pub struct HistoryNumberSchema<H>(PhantomData<H>);
 
-impl TableSchema for HistoryNumberSchema {
-    type TableName = HistoricalTableName;
-    const NAME: HistoricalTableName = HistoricalTableName::HistoryNumber;
+impl<H> Clone for HistoryNumberSchema<H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<H> Copy for HistoryNumberSchema<H> {}
+
+impl<H: HistoricalTables> TableSchema for HistoryNumberSchema<H> {
+    type TableName = H;
+    const NAME: H = H::HISTORY_NUMBER;
     type Key = HistoryNumber;
     type Value = CommitID;
 }
@@ -34,19 +64,25 @@ impl TableSchema for HistoryNumberSchema {
 /// the previous tip, have only these items and are not readable. With no row,
 /// every height is readable. Otherwise the last range is open: the historical
 /// tip is always readable.
-#[derive(Clone, Copy)]
-pub struct ReadableRangeSchema;
+pub struct ReadableRangeSchema<H>(PhantomData<H>);
 
-impl TableSchema for ReadableRangeSchema {
-    type TableName = HistoricalTableName;
-    const NAME: HistoricalTableName = HistoricalTableName::ReadableRange;
+impl<H> Clone for ReadableRangeSchema<H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<H> Copy for ReadableRangeSchema<H> {}
+
+impl<H: HistoricalTables> TableSchema for ReadableRangeSchema<H> {
+    type TableName = H;
+    const NAME: H = H::READABLE_RANGE;
     type Key = u64;
     type Value = u64;
 }
 
 /// The readable range `[start, end]` containing `height`, if any (one seek).
-pub fn readable_range_containing(
-    table: &dyn TableRead<ReadableRangeSchema>,
+pub fn readable_range_containing<H: HistoricalTables>(
+    table: &dyn TableRead<ReadableRangeSchema<H>>,
     height: u64,
 ) -> Result<Option<(u64, u64)>> {
     match table.iter(&height)?.next().transpose()? {

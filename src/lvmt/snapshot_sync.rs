@@ -21,9 +21,8 @@ use ethereum_types::H256;
 
 use crate::{
     backends::serde::{Decode, Encode},
-    errors::{Result, SnapshotSyncError},
+    lvmt::{Result, SnapshotSyncError},
     middlewares::CommitID,
-    StorageError,
 };
 
 use super::{
@@ -339,7 +338,7 @@ impl SnapshotChunk {
     }
 }
 
-pub(super) fn malformed(what: &'static str) -> StorageError {
+pub(super) fn malformed(what: &'static str) -> super::LvmtError {
     SnapshotSyncError::Malformed(what).into()
 }
 

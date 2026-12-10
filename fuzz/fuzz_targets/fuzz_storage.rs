@@ -18,7 +18,8 @@ use std::sync::Arc;
 use cfx_storage2::middlewares::versioned_flat_key_value::tests::{MockVersionedStore, CommitIDType, ParentCommitType, UniqueVec};
 use cfx_storage2::middlewares::CommitID; // H256
 use cfx_storage2::middlewares::table_schema::VersionedKeyValueSchema;
-use cfx_storage2::backends::{VersionedKVName, DatabaseTrait, PendingTableName};
+use cfx_storage2::backends::DatabaseTrait;
+use cfx_storage2::middlewares::test_tables::{TestHistoricalTable, TestPendingTable as PendingTableName};
 use cfx_storage2::backends::impls::kvdb_rocksdb::WrappedRocksDb;
 use cfx_storage2::middlewares::{primitives_verify_schema_is_empty, PendingKeyValueConfig, primitives_initialize_empty_schema};
 use cfx_storage2::middlewares::versioned_flat_key_value::pending_part::versioned_map::VersionedMap;
@@ -141,7 +142,12 @@ type TestValue = u64;
 struct TestSchema;
 
 impl VersionedKeyValueSchema for TestSchema {
-    const NAME: VersionedKVName = VersionedKVName::FlatKV;
+    type HistoricalTableName = TestHistoricalTable;
+    const HISTORY_CHANGE_TABLE: TestHistoricalTable = TestHistoricalTable::HistoryChange;
+    const HISTORY_INDEX_TABLE: TestHistoricalTable = TestHistoricalTable::HistoryIndex;
+    type PendingTableName = PendingTableName;
+    const PENDING_SNAPSHOT_TABLE: PendingTableName = PendingTableName::Snapshots;
+    const PENDING_WAL_TABLE: PendingTableName = PendingTableName::Wal;
     type Key = TestKey;
     type Value = TestValue;
 }
@@ -210,7 +216,7 @@ fn resolve_commit_id<T, P>(
 ) -> (Option<CommitID>, CommitIDType)
 where
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 {
     match spec {
         CommitIDSpec::History(idx) => {
@@ -252,7 +258,7 @@ fn resolve_parent_commit_id<T, P>(
 ) -> (Option<CommitID>, ParentCommitType)
 where
     T: VersionedKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<T::PendingTableName>,
 {
     match spec {
         ParentCommitSpec::Pending(idx) => {

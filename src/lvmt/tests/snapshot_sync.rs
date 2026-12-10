@@ -12,15 +12,17 @@ use std::{
 
 use rand_chacha::ChaChaRng;
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
+use crate::lvmt::LvmtError;
 use crate::{
-    backends::{HistoricalTableName, PendingTableName, WrappedInMemoryDb},
-    errors::{Result, SnapshotSyncError},
+    backends::WrappedInMemoryDb,
     lvmt::{
         auth_changes::{amt_change_hash, key_value_hash},
         mmr::{bag_peaks, MmrProof},
         snapshot_sync::{Applied, ChunkId, Manifest, ManifestHeader, SnapshotChunk},
         types::{key_digest, AmtId, AuthChangeKey, AuthChangeNode},
     },
+    lvmt::{Result, SnapshotSyncError},
     middlewares::{get_rng_for_test, CommitID},
     StorageError,
 };
@@ -98,7 +100,7 @@ impl Chain {
 
 fn sync_err<T>(result: Result<T>) -> SnapshotSyncError {
     match result {
-        Err(StorageError::SnapshotSync(e)) => e,
+        Err(LvmtError::SnapshotSync(e)) => e,
         Err(e) => panic!("not a snapshot sync error: {e:?}"),
         Ok(_) => panic!("expected an error"),
     }
@@ -1087,7 +1089,7 @@ fn test_lvmt_snapshot_sync_import_writes_items_at_their_anchors() {
             ));
             assert!(matches!(
                 r.get_key_last_modified(*c, &u64_to_boxed_u8(1_000_000)),
-                Err(StorageError::StateUnavailable(_))
+                Err(LvmtError::Storage(StorageError::StateUnavailable(_)))
             ));
             assert!(r.get(*c, u64_to_boxed_u8(1_000_000)).is_err());
             assert!(r
@@ -1352,7 +1354,7 @@ fn test_lvmt_snapshot_sync_truncate_then_import_from_a_fork() {
     // the store is again the one before the import.
     assert!(matches!(
         receiver.truncate_history(3),
-        Err(StorageError::StateUnavailable(_))
+        Err(LvmtError::Storage(StorageError::StateUnavailable(_)))
     ));
     receiver.truncate_history(1).unwrap();
     for c in [first, main[0]] {
@@ -1561,7 +1563,7 @@ fn test_lvmt_snapshot_sync_incremental_import() {
     m.anchor_commits[0].1 = 2;
     assert!(matches!(
         try_import_onto_base(&main, &m.to_bytes(), &chunks),
-        Err(StorageError::SnapshotSync(_))
+        Err(LvmtError::SnapshotSync(_))
     ));
     let mut m = manifest.clone();
     for (_, hash) in m.mmr_nodes.iter_mut() {
@@ -1569,7 +1571,7 @@ fn test_lvmt_snapshot_sync_incremental_import() {
     }
     assert!(matches!(
         try_import_onto_base(&main, &m.to_bytes(), &chunks),
-        Err(StorageError::SnapshotSync(_))
+        Err(LvmtError::SnapshotSync(_))
     ));
 }
 
@@ -1864,7 +1866,7 @@ fn test_lvmt_history_gc_pins_and_imports() {
     let session = receiver.begin_import(&manifest, &AMT).unwrap();
     assert_eq!(
         receiver.gc_history(2),
-        Err(StorageError::HistoryGc("an import is being written"))
+        Err(StorageError::HistoryGc("an import is being written").into())
     );
     session.abort(&mut receiver).unwrap();
 }
@@ -2142,7 +2144,7 @@ fn test_lvmt_export_pauses() {
         loop {
             // At the historical tip (height 35): removes nothing but the pending part.
             match db.truncate_history(35) {
-                Err(StorageError::SnapshotSync(SnapshotSyncError::ExportBeingPrepared)) => break,
+                Err(LvmtError::SnapshotSync(SnapshotSyncError::ExportBeingPrepared)) => break,
                 Ok(()) if Instant::now() < deadline => {}
                 other => panic!("no refusal before the deadline: {other:?}"),
             }

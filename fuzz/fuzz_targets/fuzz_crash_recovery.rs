@@ -8,10 +8,9 @@ use std::{fs, path::PathBuf};
 use tempfile::tempdir;
 
 // 被测系统依赖
-use cfx_storage2::backends::{
-    impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, HistoricalTableName, PendingTableName,
-};
-use cfx_storage2::errors::Result as LvmtResult;
+use cfx_storage2::backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait};
+use cfx_storage2::lvmt::table_name::{HistoricalTableName, PendingTableName};
+use cfx_storage2::lvmt::Result as LvmtResult;
 use cfx_storage2::lvmt::crypto::PE;
 use cfx_storage2::middlewares::CommitID;
 use cfx_storage2::LvmtStorage;
@@ -223,11 +222,13 @@ fuzz_target!(|input: CrashFuzzInput| {
                             run_verification_after_successful_promotion(&mut db, &setup);
                         }
                         Err(e) => {
-                            use cfx_storage2::StorageError;
+                            use cfx_storage2::{LvmtError, StorageError};
                             use cfx_storage2::middlewares::RecoveryError;
 
                             match e {
-                                StorageError::RecoveryError(RecoveryError::NoValidSnapshotFound) => {
+                                LvmtError::Storage(StorageError::RecoveryError(
+                                    RecoveryError::NoValidSnapshotFound,
+                                )) => {
                                     // 与集成测试一致：走 bootstrap → 补一次 commit_2 → 成功态验证
                                     let mut db = LvmtStorage::from_bootstrap_for_fuzzing(
                                         historical_db.clone(),

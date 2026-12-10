@@ -23,13 +23,12 @@ use super::{
         AllocatePosition, AmtId, AmtNodeId, AuthChangeKey, AuthChangeNode, CurvePointWithVersion,
     },
 };
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
+use crate::lvmt::LvmtError;
 use crate::{
-    backends::{
-        DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, TableReader,
-        WriteSchemaTrait,
-    },
-    errors::Result,
+    backends::{DatabaseTrait, TableRead, TableReader, WriteSchemaTrait},
     lvmt::types::{compute_amt_node_id, AllocationKeyInfo, KEY_SLOT_SIZE},
+    lvmt::Result,
     middlewares::{history_number_to_height, table_schema::KeyValueSnapshotRead, CommitID},
     traits::KeyValueStoreBulksTrait,
     StorageError,
@@ -219,25 +218,26 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStore<'cache, 'db, P> 
     }
 
     pub fn query_commit_existence(&self, commit: &CommitID) -> Result<bool> {
-        self.key_value_store.query_commit_existence(commit)
+        Ok(self.key_value_store.query_commit_existence(commit)?)
     }
 
     // check whether `commit_id` is already in historical part
     // TODO: this function should be invoked in many interfaces
     fn is_in_historical_part(&self, commit: &CommitID) -> Result<bool> {
-        self.key_value_store.is_in_historical_part(commit)
+        Ok(self.key_value_store.is_in_historical_part(commit)?)
     }
 }
 
 // Write
 impl<P: DatabaseTrait<PendingTableName>> LvmtStore<'_, '_, P> {
     pub fn checkout_current(&mut self, commit: CommitID) -> Result<()> {
-        self.key_value_store.checkout_current(commit)
+        Ok(self.key_value_store.checkout_current(commit)?)
     }
 
     fn commit_to_pending_db(&self, pending_write_schema: P::WriteSchema) -> Result<()> {
-        self.pending_persistence_backend
-            .commit(pending_write_schema)
+        Ok(self
+            .pending_persistence_backend
+            .commit(pending_write_schema)?)
     }
 
     /// This function discards the siblings of the nodes from the root (excluded) to `commit_id` (included).
@@ -264,7 +264,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStore<'_, '_, P> {
         if (key_value_has_discarded_nodes != amt_node_has_discarded_nodes)
             || (key_value_has_discarded_nodes != slot_alloc_has_discarded_nodes)
         {
-            return Err(crate::StorageError::ConsistencyCheckFailure);
+            return Err(crate::StorageError::ConsistencyCheckFailure.into());
         }
 
         if key_value_has_discarded_nodes {
@@ -370,7 +370,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtStore<'_, '_, P> {
         // Fails with `CommitIDNotFound` if the base is gone, before anything is written.
         let (height, _) = self.reader().mmr_parent(prepared.base)?;
         if height != prepared.height {
-            return Err(StorageError::ConsistencyCheckFailure);
+            return Err(StorageError::ConsistencyCheckFailure.into());
         }
         self.write_prepared(new_commit, prepared)
     }
@@ -734,7 +734,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         commit: CommitID,
         key: &AuthChangeKey,
     ) -> Result<Option<AuthChangeNode>> {
-        self.auth_changes.get_versioned_key(&commit, key)
+        Ok(self.auth_changes.get_versioned_key(&commit, key)?)
     }
 
     /// Get the root hash of the auth-change tree written by the given commit.
@@ -761,13 +761,13 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
 
     pub(super) fn mmr_entry(&self, commit: CommitID) -> Result<MmrEntry> {
         self.get_mmr_entry(commit)?
-            .ok_or(StorageError::MmrEntryNotFound(commit))
+            .ok_or(LvmtError::MmrEntryNotFound(commit))
     }
 
     pub(super) fn commit_height(&self, commit: CommitID) -> Result<u64> {
         self.key_value_reader
             .get_commit_height(&commit)?
-            .ok_or(StorageError::CommitIDNotFound)
+            .ok_or(StorageError::CommitIDNotFound.into())
     }
 
     /// The history accumulator of `commit`: the MMR root over the state roots of
@@ -789,7 +789,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         {
             Ok(ancestor) => self.get_mmr_entry(ancestor),
             Err(StorageError::CommitIDNotFound) => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -822,7 +822,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
             .mmr_nodes
             .get(&MmrNodeKey(level, index))?
             .ok_or_else(|| {
-                StorageError::ProofUnavailable(format!("MMR node ({level}, {index}) not stored"))
+                LvmtError::ProofUnavailable(format!("MMR node ({level}, {index}) not stored"))
             })?)
     }
 
@@ -837,7 +837,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
                 .get_ancestor_at_height(&commit, leaf_index)?
                 != ancestor
         {
-            return Err(StorageError::ProofUnavailable(format!(
+            return Err(LvmtError::ProofUnavailable(format!(
                 "{ancestor:?} is not a strict ancestor of {commit:?}"
             )));
         }
@@ -882,7 +882,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         node_index: u16,
     ) -> Result<Option<AllocationKeyInfo>> {
         let slot_alloc_view = self.slot_alloc_reader.get_versioned_store(&commit, false)?;
-        slot_alloc_view.get(&amt_id.child(node_index))
+        Ok(slot_alloc_view.get(&amt_id.child(node_index))?)
     }
 
     /// The leaf values of the root AMT at `commit`: entry `i` is the version of the
@@ -1045,8 +1045,9 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
         &self,
         commit: CommitID,
     ) -> Result<Vec<(AmtId, CurvePointWithVersion)>> {
-        self.amt_node_reader
-            .get_historical_commit_changes(&commit, AmtId::root())
+        Ok(self
+            .amt_node_reader
+            .get_historical_commit_changes(&commit, AmtId::root())?)
     }
 
     /// Get the commit at which the commitment of AMT `amt_id` was last updated as of
@@ -1100,14 +1101,14 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
     /// historical in a readable range. An anchor commit below an imported commit
     /// is stored, but its state is not readable.
     pub fn query_commit_existence(&self, commit: &CommitID) -> Result<bool> {
-        self.key_value_reader.query_commit_existence(commit)
+        Ok(self.key_value_reader.query_commit_existence(commit)?)
     }
 
     /// The readable range of heights `[start, end]` containing `commit`, `end`
     /// being `u64::MAX` for the range at the top; `None` if the state at
     /// `commit` is not readable or `commit` is unknown.
     pub fn readable_range_of(&self, commit: &CommitID) -> Result<Option<(u64, u64)>> {
-        self.key_value_reader.readable_range_of(commit)
+        Ok(self.key_value_reader.readable_range_of(commit)?)
     }
 
     pub fn proof_config(&self) -> ProofConfig {
@@ -1182,7 +1183,7 @@ impl<'cache, 'db, P: DatabaseTrait<PendingTableName>> LvmtStoreReader<'cache, 'd
     }
 
     pub fn checkout_current(&self, commit: CommitID) -> Result<()> {
-        self.key_value_reader.checkout_current(commit)
+        Ok(self.key_value_reader.checkout_current(commit)?)
     }
 
     pub fn get_key_value_reader(&self) -> &VersionedStoreReader<'cache, 'db, FlatKeyValue, P> {

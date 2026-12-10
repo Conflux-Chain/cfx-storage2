@@ -1,3 +1,4 @@
+use crate::lvmt::table_name::PendingTableName;
 use std::collections::BTreeMap;
 
 use blake2::Blake2s;
@@ -5,7 +6,7 @@ use ethereum_types::H256;
 use tinyvec::ArrayVec;
 
 use crate::{
-    backends::{serde::Encode, PendingTableName, TableSchema},
+    backends::{serde::Encode, TableSchema},
     lvmt::types::auth_changes::log2_ceil,
     middlewares::{ChangeKey, CommitID},
 };
@@ -154,8 +155,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::iter::repeat_n;
 
+    use crate::lvmt::hash::blake2s_tuple;
     use crate::lvmt::types::test_utils::bytes32_strategy;
-    use crate::utils::hash::blake2s_tuple;
 
     use super::*;
     use proptest::collection::vec;

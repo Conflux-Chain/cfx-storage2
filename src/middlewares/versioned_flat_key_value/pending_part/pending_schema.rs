@@ -5,14 +5,19 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::backends::serde::{Decode, Encode, FixedLengthEncoded};
-use crate::backends::{TableKey, VersionedKVName};
+use crate::backends::{TableKey, TableNameTrait};
 use crate::middlewares::versioned_flat_key_value::table_schema::VersionedKeyValueSchema;
 use crate::types::ValueEntry;
 
 use super::PendingError;
 
 pub trait PendingKeyValueSchema: 'static + Copy + Send + Sync + Debug {
-    const KV_NAME: VersionedKVName;
+    /// The table names of the pending database the schema is persisted in.
+    type TableName: TableNameTrait;
+    /// The table of the schema's snapshots.
+    const SNAPSHOT_TABLE: Self::TableName;
+    /// The table of the schema's write-ahead log.
+    const WAL_TABLE: Self::TableName;
 
     type Key: TableKey + ToOwned<Owned = Self::Key> + Clone + Hash;
     type CommitId: ToOwned<Owned = Self::CommitId>
@@ -112,7 +117,9 @@ where
         + Decode
         + FixedLengthEncoded,
 {
-    const KV_NAME: VersionedKVName = T::NAME;
+    type TableName = T::PendingTableName;
+    const SNAPSHOT_TABLE: T::PendingTableName = T::PENDING_SNAPSHOT_TABLE;
+    const WAL_TABLE: T::PendingTableName = T::PENDING_WAL_TABLE;
 
     type Key = T::Key;
     type CommitId = CId;

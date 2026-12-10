@@ -3,7 +3,7 @@ use crate::errors::{DecResult, DecodeError};
 use crate::lvmt::types::auth_changes::bit_ones;
 use crate::{
     backends::serde::{Decode, Encode},
-    utils::hash::blake2s_tuple,
+    lvmt::hash::blake2s_tuple,
 };
 use ethereum_types::H256;
 use std::borrow::Cow;

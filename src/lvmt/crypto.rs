@@ -22,3 +22,9 @@ pub type Fq = <PE as ark_ec::pairing::Pairing>::BaseField;
 pub type FrInt = <Fr as PrimeField>::BigInt;
 pub type FqInt = <Fq as PrimeField>::BigInt;
 pub type Fq2 = <G2Aff as AffineRepr>::BaseField;
+
+impl From<SerializationError> for crate::errors::DecodeError {
+    fn from(_: SerializationError) -> Self {
+        Self::Custom("cannot parse a curve point")
+    }
+}

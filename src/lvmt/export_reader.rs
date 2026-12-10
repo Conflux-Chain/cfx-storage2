@@ -37,9 +37,10 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
 use crate::{
-    backends::{DatabaseTrait, HistoricalTableName, PendingTableName},
-    errors::{Result, SnapshotSyncError},
+    backends::DatabaseTrait,
+    lvmt::{Result, SnapshotSyncError},
     middlewares::{historical_tip, CommitID, KeyValueStoreBulks, VersionedStoreReader},
 };
 
@@ -332,7 +333,7 @@ mod tests {
     use std::{sync::mpsc, sync::Arc, thread, time::Duration};
 
     use super::ExportGate;
-    use crate::{errors::SnapshotSyncError, StorageError};
+    use crate::lvmt::{LvmtError, SnapshotSyncError};
 
     fn wait_until(gate: &ExportGate, done: impl Fn(&super::GateState) -> bool) {
         while !done(&gate.state.lock()) {
@@ -347,7 +348,7 @@ mod tests {
         let refused = || {
             matches!(
                 gate.begin_exclusive(),
-                Err(StorageError::SnapshotSync(
+                Err(LvmtError::SnapshotSync(
                     SnapshotSyncError::ExportBeingPrepared
                 ))
             )

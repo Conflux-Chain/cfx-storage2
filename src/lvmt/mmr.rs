@@ -26,10 +26,11 @@ use std::borrow::Cow;
 use blake2::{Blake2s, Digest};
 use ethereum_types::H256;
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName};
 use crate::{
     backends::{
         serde::{Decode, Encode},
-        HistoricalTableName, PendingTableName, TableSchema,
+        TableSchema,
     },
     errors::{DecResult, DecodeError},
     middlewares::CommitID,

@@ -2,15 +2,12 @@
 
 pub mod backends;
 pub mod errors;
-mod example;
 
 #[cfg(fuzzing)]
 pub mod lvmt;
 
 #[cfg(not(fuzzing))]
 mod lvmt;
-
-mod macros;
 
 #[cfg(fuzzing)]
 pub mod middlewares;
@@ -22,7 +19,7 @@ pub mod traits;
 pub mod types;
 mod utils;
 
-pub use errors::{Result, SnapshotSyncError, StorageError};
+pub use errors::{Result, StorageError};
 /// See the `test-hooks` feature.
 #[cfg(feature = "test-hooks")]
 pub use lvmt::export_pauses;
@@ -30,9 +27,9 @@ pub use lvmt::{
     compute_state_root,
     types::{AuthChangeKey, AuthChangeNode, CurvePointWithVersion},
     verify_lvmt_proof, Anchor, AnchoredAmt, AnchoredKey, Applied, AuthChangeProof, ChunkId,
-    ExportPin, HistoricalReader, ImportSession, LayerProof, LvmtProof, LvmtProofError,
+    ExportPin, HistoricalReader, ImportSession, LayerProof, LvmtError, LvmtProof, LvmtProofError,
     LvmtSnapshot, LvmtStorage, LvmtStore, LvmtStoreReader, LvmtValue, Manifest, ManifestHeader,
     MmrProof, PendingCleanup, PendingSnapshot, PreparedCommit, ProofConfig, SnapshotChunk,
-    SnapshotExport, StateRoot, StateRootParts, EMPTY_AUTH_CHANGE_ROOT, EMPTY_HROOT,
-    SNAPSHOT_FORMAT_VERSION,
+    SnapshotExport, SnapshotSyncError, StateRoot, StateRootParts, EMPTY_AUTH_CHANGE_ROOT,
+    EMPTY_HROOT, SNAPSHOT_FORMAT_VERSION,
 };

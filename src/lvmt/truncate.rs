@@ -10,12 +10,13 @@
 
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
+use crate::lvmt::table_name::{HistoricalTableName, PendingTableName, ReadableRangeSchema};
 use crate::{
-    backends::{DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, WriteSchemaTrait},
-    errors::Result,
+    backends::{DatabaseTrait, TableRead, WriteSchemaTrait},
+    lvmt::Result,
     middlewares::{
         height_to_history_number, readable_range_containing, truncate_history_from,
-        truncate_ids_from, CommitID, ReadableRangeSchema,
+        truncate_ids_from, CommitID,
     },
     StorageError,
 };
@@ -55,13 +56,13 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
                 .historical_tip()?
                 .ok_or(StorageError::CommitIDNotFound)?;
             if height > tip_height {
-                return Err(StorageError::CommitIDNotFound);
+                return Err(StorageError::CommitIDNotFound.into());
             }
             let target = reader
                 .key_value_reader()
                 .get_ancestor_at_height(&tip, height)?;
             if !reader.query_commit_existence(&target)? {
-                return Err(StorageError::StateUnavailable(target));
+                return Err(StorageError::StateUnavailable(target).into());
             }
         }
         self.remove_history_from(Some(height))
@@ -106,7 +107,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             AmtId::root(),
             &write_schema,
         )?;
-        let removed = truncate_ids_from::<D>(db.clone(), first, &write_schema)?;
+        let removed = truncate_ids_from::<_, D>(db.clone(), first, &write_schema)?;
         for commit in &removed {
             write_schema.write::<AnchorCommitTable>((Cow::Owned(*commit), None));
         }

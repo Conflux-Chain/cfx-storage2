@@ -1,6 +1,7 @@
+use crate::lvmt::table_name::PendingTableName;
 use crate::{
-    backends::{DatabaseTrait, PendingTableName},
-    errors::Result,
+    backends::DatabaseTrait,
+    lvmt::Result,
     middlewares::{table_schema::VersionedKeyValueSchema, CommitID, SnapshotView},
     traits::{KeyValueStoreManager, KeyValueStoreRead},
 };
@@ -39,7 +40,7 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtSnapshot<'_, '_, P> {
         &self,
         key: &<FlatKeyValue as VersionedKeyValueSchema>::Key,
     ) -> Result<Option<<FlatKeyValue as VersionedKeyValueSchema>::Value>> {
-        self.key_value_view.get(key)
+        Ok(self.key_value_view.get(key)?)
     }
 
     pub fn iter_range(
@@ -55,7 +56,8 @@ impl<P: DatabaseTrait<PendingTableName>> LvmtSnapshot<'_, '_, P> {
                 ),
             >,
     > {
-        self.key_value_view
-            .iter_range(lower_bound_incl, upper_bound_excl)
+        Ok(self
+            .key_value_view
+            .iter_range(lower_bound_incl, upper_bound_excl)?)
     }
 }

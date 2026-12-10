@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    format::SnapshotId, DatabaseTrait, PendingKeyValueSchema, PendingTableName, Result, TableRead,
-    WalKey, WalTable, WriteSchemaTrait,
+    format::SnapshotId, DatabaseTrait, PendingKeyValueSchema, Result, TableRead, WalKey, WalTable,
+    WriteSchemaTrait,
 };
 
 /// Deletes all WAL records of a snapshot using the snapshot ID.
@@ -12,7 +12,7 @@ use super::{
 /// The deletion of the snapshot records is beyond this function.
 pub(super) fn delete_wal_by_snapshot_id<
     S: PendingKeyValueSchema,
-    P: DatabaseTrait<PendingTableName>,
+    P: DatabaseTrait<S::TableName>,
 >(
     wal_view: &Arc<impl TableRead<WalTable<S>> + Send + Sync>,
     write_schema: &P::WriteSchema,

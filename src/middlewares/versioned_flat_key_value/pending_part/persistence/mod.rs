@@ -40,8 +40,7 @@ use self::format::{
 use crate::{
     backends::{
         serde::{Decode, Encode, EncodeSubKey, FixedLengthEncoded},
-        DatabaseTrait, PendingTableName, SeekKey, TableItem, TableIter, TableRead, TableSchema,
-        WriteSchemaTrait,
+        DatabaseTrait, SeekKey, TableItem, TableIter, TableRead, TableSchema, WriteSchemaTrait,
     },
     middlewares::versioned_flat_key_value::pending_part::persistence::format::{
         SnapshotKey, WalKey,
@@ -61,7 +60,7 @@ use crate::{
 
 #[cfg(test)]
 use crate::{
-    backends::{VersionedKVName, WrappedInMemoryDb},
+    backends::WrappedInMemoryDb,
     errors::StorageError,
     middlewares::versioned_flat_key_value::{PendingKeyValueConfig, VersionedKeyValueSchema},
 };
@@ -111,7 +110,7 @@ impl PersistenceTracker {
 fn write_tree_snapshot<S: PendingKeyValueSchema>(
     tree: &Tree<S>,
     snapshot_id: SnapshotId,
-    write_schema: &impl WriteSchemaTrait<PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
 ) {
     write_exported_snapshot(tree.export_snapshot(), snapshot_id, write_schema);
 }
@@ -120,7 +119,7 @@ fn write_tree_snapshot<S: PendingKeyValueSchema>(
 fn write_exported_snapshot<S: PendingKeyValueSchema>(
     snapshot: TreeSnapshot<S>,
     snapshot_id: SnapshotId,
-    write_schema: &impl WriteSchemaTrait<PendingTableName>,
+    write_schema: &impl WriteSchemaTrait<S::TableName>,
 ) {
     let TreeSnapshot {
         parent_of_root,
@@ -205,7 +204,7 @@ pub struct SnapshotTiming {
 /// each step. For benches deciding which steps of a snapshot could leave the lock
 /// held during a root change.
 #[cfg(test)]
-pub(super) fn time_tree_snapshot<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+pub(super) fn time_tree_snapshot<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
     tree: &Tree<S>,
     db: &P,
 ) -> Result<SnapshotTiming> {
@@ -235,7 +234,7 @@ pub(super) fn time_tree_snapshot<S: PendingKeyValueSchema, P: DatabaseTrait<Pend
 
 /// The heights of the snapshots of schema `S` in `db`, in increasing order.
 #[cfg(test)]
-pub fn snapshot_heights<S: PendingKeyValueSchema, P: DatabaseTrait<PendingTableName>>(
+pub fn snapshot_heights<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
     db: &std::sync::Arc<P>,
 ) -> Result<Vec<u64>> {
     let view = db.view::<SnapshotsTable<S>>()?;

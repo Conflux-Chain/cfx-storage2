@@ -18,13 +18,13 @@ use std::{
 
 use parking_lot::Mutex;
 
+use crate::lvmt::table_name::{
+    HistoricalTableName, HistoryNumberSchema, PendingTableName, ReadableRangeSchema,
+};
 use crate::{
-    backends::{DatabaseTrait, HistoricalTableName, PendingTableName, TableRead, WriteSchemaTrait},
-    errors::Result,
-    middlewares::{
-        gc_history_below, height_to_history_number, CommitID, HistoryNumberSchema,
-        ReadableRangeSchema,
-    },
+    backends::{DatabaseTrait, TableRead, WriteSchemaTrait},
+    lvmt::Result,
+    middlewares::{gc_history_below, height_to_history_number, CommitID},
     StorageError,
 };
 
@@ -87,7 +87,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// export.
     pub fn gc_history(&mut self, floor: u64) -> Result<u64> {
         if self.import_marker()?.is_some() {
-            return Err(StorageError::HistoryGc("an import is being written"));
+            return Err(StorageError::HistoryGc("an import is being written").into());
         }
         // Not while a historical reader prepares an export (see
         // `super::export_reader`): it reads below its height.
@@ -164,7 +164,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
                 } else {
                     write_schema.write::<HistoryNumberSchema>((Cow::Owned(*n), None));
                     write_schema
-                        .write::<crate::middlewares::CommitIDSchema>((Cow::Owned(*c), None));
+                        .write::<crate::lvmt::table_name::CommitIDSchema>((Cow::Owned(*c), None));
                     write_schema.write::<AnchorCommitTable>((Cow::Owned(*c), None));
                 }
                 if let Some(entry) = mmr_entry {
