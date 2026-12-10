@@ -3,10 +3,10 @@
 pub mod backends;
 pub mod errors;
 
-#[cfg(fuzzing)]
+#[cfg(all(feature = "lvmt", fuzzing))]
 pub mod lvmt;
 
-#[cfg(not(fuzzing))]
+#[cfg(all(feature = "lvmt", not(fuzzing)))]
 mod lvmt;
 
 #[cfg(fuzzing)]
@@ -23,6 +23,7 @@ pub use errors::{Result, StorageError};
 /// See the `test-hooks` feature.
 #[cfg(feature = "test-hooks")]
 pub use lvmt::export_pauses;
+#[cfg(feature = "lvmt")]
 pub use lvmt::{
     compute_state_root,
     types::{AuthChangeKey, AuthChangeNode, CurvePointWithVersion},

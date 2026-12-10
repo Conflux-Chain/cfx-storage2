@@ -438,7 +438,6 @@ fn handle_vec_for_collect_le<T: Into<u64> + Copy>(
 mod tests {
     use std::any::TypeId;
 
-    use ark_std::iterable::Iterable;
     use itertools::Itertools;
     use rand_distr::num_traits::Bounded;
 
