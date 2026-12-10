@@ -12,6 +12,9 @@
 //! and the history (in the historical database).
 
 mod error;
+mod history;
+#[cfg(test)]
+mod iter_tests;
 mod storage;
 mod tables;
 #[cfg(test)]
@@ -19,6 +22,7 @@ mod tests;
 mod value;
 
 pub use error::{FlatError, Result};
+pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};
 pub use storage::{FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};
 pub use tables::{FlatHistoricalTable, FlatPendingTable};
 

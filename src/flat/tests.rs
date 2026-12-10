@@ -184,6 +184,57 @@ fn check<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTabl
             );
         }
     }
+    // Iterations and exports, on some commits.
+    let mut rng = StdRng::seed_from_u64(model.next_id);
+    let history = store.history();
+    for id in model.readable() {
+        if rng.gen_range(0..4) != 0 {
+            continue;
+        }
+        let state = &model.nodes[&id].state;
+        let prefix: Box<[u8]> = match rng.gen_range(0..3) {
+            0 => Box::from(&[][..]),
+            1 => Box::from(&[0u8; 6][..]),
+            _ => Box::from(&rng.gen_range(0..keys).to_be_bytes()[..7]),
+        };
+        let expected: Vec<_> = state
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let checked_out = store.checked_out();
+        let mut iter = store.iter_prefix(&id, &prefix).unwrap();
+        let mut got = vec![];
+        let limit = rng.gen_range(1..8);
+        while let Some(batch) = iter.next_batch(limit).unwrap() {
+            assert!(batch.len() <= limit);
+            got.extend(batch);
+        }
+        assert_eq!(got, expected, "prefix {prefix:?}");
+        assert_eq!(store.checked_out(), checked_out);
+
+        if !model.pending.contains(&id) {
+            let from: Box<[u8]> = Box::from(&rng.gen_range(0..keys).to_be_bytes()[..6]);
+            let to: Option<Box<[u8]>> = rng
+                .gen_bool(0.5)
+                .then(|| Box::from(&rng.gen_range(0..keys).to_be_bytes()[..]));
+            let expected: Vec<_> = state
+                .range(from.clone()..)
+                .filter(|(k, _)| to.as_ref().map_or(true, |to| *k < to))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut got = vec![];
+            let mut next = Some(from);
+            while let Some(from) = next {
+                let batch = history.export(&id, &from, to.as_deref(), limit).unwrap();
+                assert!(batch.items.len() <= limit);
+                got.extend(batch.items);
+                next = batch.next;
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
     assert_eq!(
         store.historical_tip().unwrap(),
         model

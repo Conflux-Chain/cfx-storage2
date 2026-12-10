@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
 
 use crate::backends::DatabaseTrait;
 use crate::middlewares::table_schema::EncodingOrderedKey;
@@ -331,6 +331,34 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P
         self.tree_with_tracker
             .tree
             .get_path_changes(commit_id, filter)
+    }
+
+    /// The commit checked out, if any.
+    pub fn checked_out(&self) -> Option<S::CommitId> {
+        self.current.read().as_ref().map(|c| c.get_commit_id())
+    }
+
+    /// The changes of the keys in `range` on the pending path from the root to
+    /// `commit_id`, in key order: those of the checked-out state if
+    /// `commit_id` is checked out, else collected from the tree. The checkout
+    /// is not changed.
+    pub fn get_path_changes_in_range(
+        &self,
+        commit_id: &S::CommitId,
+        range: impl RangeBounds<S::Key>,
+    ) -> PendResult<BTreeMap<S::Key, ValueEntry<S::Value>>> {
+        let guard = self.current.read();
+        if let Some(current) = guard.as_ref().filter(|c| c.get_commit_id() == *commit_id) {
+            return Ok(current
+                .range(range)
+                .map(|(key, record)| (key.clone(), record.value.clone()))
+                .collect());
+        }
+        drop(guard);
+        Ok(self
+            .get_path_changes(commit_id, |key| range.contains(key))?
+            .into_iter()
+            .collect())
     }
 
     // None: pending_part not know

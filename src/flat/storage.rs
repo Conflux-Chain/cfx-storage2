@@ -16,6 +16,10 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use super::FlatError;
 use super::{
+    history::{
+        begin_prefix_iter, prefix_range, readable_history_number, FlatHistory, HistoryShared,
+        PrefixIter,
+    },
     tables::{
         CommitIdTable, FlatHistoricalTable, FlatKeyValues, FlatPendingTable, HistoryNumberTable,
         ReadableRangeTable,
@@ -58,6 +62,8 @@ pub struct FlatStorage<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<F
     /// Shared with the [`PendingSnapshot`]s it hands out: the height of the
     /// latest pending snapshot they wrote, held while one is written.
     snapshot_written_height: Arc<Mutex<u64>>,
+    /// Shared with the detached readers of the history, see [`super::history`].
+    pub(super) history: Arc<HistoryShared>,
     /// Where to stop a write as if the process stopped there.
     #[cfg(test)]
     pub(super) crash_at: Option<CrashPoint>,
@@ -206,6 +212,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             cache: VersionedStoreCache::from_initialized_state(tree),
             last_gc_height: Arc::new(AtomicU64::new(0)),
             snapshot_written_height: Arc::new(Mutex::new(0)),
+            history: Default::default(),
             #[cfg(test)]
             crash_at: None,
         }
@@ -285,6 +292,63 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// are pending.
     pub fn height_of_pending_root(&self) -> u64 {
         self.cache.get_height_of_root()
+    }
+
+    /// The commit checked out, if any (see [`FlatReader::checkout_current`]).
+    pub fn checked_out(&self) -> Option<CommitID> {
+        self.cache.checked_out()
+    }
+
+    /// Reads of the history detached from the store: exports.
+    pub fn history(&self) -> FlatHistory<D> {
+        FlatHistory {
+            db: self.historical_db.clone(),
+            shared: self.history.clone(),
+        }
+    }
+
+    /// Begins an iteration over the keys starting with `prefix` (empty: all
+    /// keys) in the state of `commit`, pending or historical (readable), in
+    /// key order; see [`PrefixIter::next_batch`]. Deleted keys are not
+    /// listed.
+    ///
+    /// The changes of the pending part on the path to `commit` are taken now
+    /// (from the checked-out state if `commit` is checked out, else from the
+    /// pending part; the checkout is not changed), and the history is read at
+    /// the version below them, pinned for the iteration. The iteration holds
+    /// no borrow of the store: its batches run outside the lock around it, and
+    /// read the state of `commit` as of now whatever is committed or confirmed
+    /// meanwhile. A truncation or an import step in between makes the next
+    /// batch fail instead.
+    pub fn iter_prefix(&self, commit: &CommitID, prefix: &[u8]) -> Result<PrefixIter<D>> {
+        let _batch = self.history.lock.read();
+        let reader = self.as_reader()?;
+        let (version, pending) = match reader
+            .inner
+            .get_pending_path_changes_in_range(commit, prefix_range(prefix))?
+        {
+            Some(changes) => {
+                let version = match reader.inner.get_parent_of_root() {
+                    Some(tip) => Some(
+                        reader
+                            .inner
+                            .get_history_number(&tip)?
+                            .ok_or(StorageError::ConsistencyCheckFailure)?,
+                    ),
+                    None => None,
+                };
+                let changes = changes
+                    .into_iter()
+                    .map(|(key, value)| (key, value.unwrap_or_else(StoredValue::tombstone)))
+                    .collect();
+                (version, changes)
+            }
+            None => (
+                Some(readable_history_number(&self.historical_db, commit)?),
+                Default::default(),
+            ),
+        };
+        Ok(begin_prefix_iter(self.history(), prefix, version, pending))
     }
 }
 
@@ -485,6 +549,8 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// cleared: after a stop in between, the pending part no longer matches
     /// the historical tip when the store is opened, and is cleared then.
     pub fn truncate_history(&mut self, height: u64) -> Result<()> {
+        let history = self.history.clone();
+        let _rewrite = history.lock.write();
         let (tip, tip_height) = self
             .historical_tip()?
             .ok_or(StorageError::CommitIDNotFound)?;
@@ -497,11 +563,13 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             return Err(StorageError::StateUnavailable(target).into());
         }
         drop(reader);
+        history.count_rewrite();
         self.remove_history_from(Some(height), D::write_schema())
     }
 
     /// Removes the history above `keep` (`None`: all of it), writing also the
     /// writes already in `write_schema`, then reopens the store on the new tip.
+    /// Call holding the history lock exclusively, the rewrite counted.
     /// The readable range holding `keep` becomes the open one at the top.
     pub(super) fn remove_history_from(
         &mut self,
@@ -543,9 +611,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         self.reopen()
     }
 
-    /// Makes `floor` the lowest readable height, lowered to the historical tip;
-    /// returns the floor applied. Nothing happens if it is not above the
-    /// current one.
+    /// Makes `floor` the lowest readable height, lowered to the historical tip
+    /// and to the lowest pinned height ([`super::HistoryPin`]); returns the
+    /// floor applied. Nothing happens if it is not above the current one.
     ///
     /// The history below `floor` goes: for each key changed below it since the
     /// last collection, the versions below `floor` but the last one (the value
@@ -554,10 +622,15 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// unchanged. Costs time linear in the changes below `floor` since the last
     /// collection.
     pub fn gc_history(&mut self, floor: u64) -> Result<u64> {
+        let history = self.history.clone();
+        let _rewrite = history.lock.write();
         let Some((_, tip_height)) = self.historical_tip()? else {
             return Ok(0);
         };
-        let floor = floor.min(tip_height);
+        let mut floor = floor.min(tip_height);
+        if let Some(pinned) = history.lowest_pin() {
+            floor = floor.min(pinned);
+        }
         let current = self.history_floor()?;
         if floor <= current {
             return Ok(current);

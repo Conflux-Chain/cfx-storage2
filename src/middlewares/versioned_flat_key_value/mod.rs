@@ -5,6 +5,7 @@ pub mod history_indices;
 mod history_indices;
 
 mod history_indices_cache;
+mod history_scan;
 mod manager_impl;
 
 #[cfg(fuzzing)]
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use history_indices::{BitmapValidationError, PushError};
+pub use history_scan::scan_history;
 pub use manager_impl::SnapshotView;
 use nonempty::NonEmpty;
 #[cfg(test)]
@@ -416,6 +418,40 @@ impl<'cache, T: VersionedKeyValueSchema, P: DatabaseTrait<T::PendingTableName>>
                 .map(|(key, value)| (key, value.into_option()))
                 .collect(),
         ))
+    }
+
+    /// Like [`Self::get_pending_path_changes`], for the keys in `range`, in
+    /// key order; read from the checked-out state if `commit` is checked out.
+    /// The checkout is not changed.
+    pub fn get_pending_path_changes_in_range(
+        &self,
+        commit: &CommitID,
+        range: impl std::ops::RangeBounds<T::Key>,
+    ) -> Result<Option<BTreeMap<T::Key, Option<T::Value>>>> {
+        let Some(pending_part) = self
+            .pending_part
+            .shared()
+            .filter(|map| map.contains_commit_id(commit))
+        else {
+            return Ok(None);
+        };
+        let changes = pending_part.get_path_changes_in_range(commit, range)?;
+        Ok(Some(
+            changes
+                .into_iter()
+                .map(|(key, value)| (key, value.into_option()))
+                .collect(),
+        ))
+    }
+
+    /// The history number of `commit`, if it is a historical commit.
+    pub fn get_history_number(&self, commit: &CommitID) -> Result<Option<HistoryNumber>> {
+        Ok(self.commit_id_table.get(commit)?.map(|n| n.into_owned()))
+    }
+
+    /// The parent of the pending root: the latest historical commit, if any.
+    pub fn get_parent_of_root(&self) -> Option<CommitID> {
+        self.pending_part.get_parent_of_root()
     }
 
     /// The historical commit with the given history number, if any.
