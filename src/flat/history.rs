@@ -66,7 +66,7 @@ impl ReclaimCursor {
     /// Back to `first` at most, after the history from `first` up was removed:
     /// what is written there next may be below the floor one day.
     pub fn rewind_to(&mut self, first: HistoryNumber) {
-        if self.log.0 > first {
+        if self.log.0 >= first {
             self.log = (first, Box::default());
         }
         self.commits = self.commits.min(first);

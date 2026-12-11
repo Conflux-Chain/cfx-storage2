@@ -315,6 +315,32 @@ fn test_an_import_above_a_history_is_reclaimed() {
     assert_reads(&store, 21, &states, &(0..10).map(key).collect::<Vec<_>>());
 }
 
+/// More keys overwritten at the floor than a batch does: the reclamation does
+/// them all, over several batches, keeping their rows; once the floor is
+/// above them, the next one removes the rows.
+#[test]
+fn test_more_overwrites_at_the_floor_than_a_batch() {
+    let mut store = mem_store();
+    let all: Vec<_> = (0..20).map(key).collect();
+    let changes: Vec<Changes> = (0..4)
+        .map(|h| all.iter().map(|k| (k.clone(), Some(value(h)))).collect())
+        .collect();
+    let states = commit_all(&mut store, 0, State::new(), changes);
+    let (floor, reclaim) = store.gc_history_deferring_reclaim(1).unwrap();
+    assert_eq!(floor, 1);
+    reclaim.with_limits(SMALL).run().unwrap();
+    assert_fully_reclaimed(&store);
+    let at_floor = log_rows(&store).iter().filter(|(n, _)| *n == 1).count();
+    assert_eq!(at_floor, all.len());
+    assert_reads(&store, 0, &states, &all);
+
+    let (_, reclaim) = store.gc_history_deferring_reclaim(2).unwrap();
+    reclaim.with_limits(SMALL).run().unwrap();
+    assert_fully_reclaimed(&store);
+    assert!(log_rows(&store).iter().all(|(n, _)| *n >= 2));
+    assert_reads(&store, 0, &states, &all);
+}
+
 /// Collections in small batches give the same history as one done at once,
 /// and leave nothing to reclaim below the floor; the reads at the readable
 /// heights do not change, whether the reclamation is run, run in part, or

@@ -268,22 +268,26 @@ impl<D: DatabaseTrait<FlatHistoricalTable>> HistoryReclaim<D> {
         // The keys done in this batch: their writes are not in `db` yet, and
         // nothing is left for them below the floor.
         let mut keys_done = HashSet::new();
+        // The cursor is among the rows of its height: those before it are
+        // removed if the height was below the floor then, kept if it was the
+        // floor. Once the floor is above that height, the kept ones are
+        // garbage: back to the start of the height.
         let (from, from_key) = &cursor.log;
-        for item in log.iter(&ChangeKey::new(*from, from_key.clone()))? {
+        let from_key = if *from < floor {
+            Box::default()
+        } else {
+            from_key.clone()
+        };
+        for item in log.iter(&ChangeKey::new(*from, from_key))? {
             let (row, _) = item?;
             let row = row.into_owned();
             let number = row.commit();
             if number > floor {
                 break;
             }
-            // The rows at the floor stay (see below), and so does the cursor
-            // before them: a batch that stops among them ends the
-            // reclamation, the next one reads them again.
             let stop = |next_log: &mut Option<_>, done: &mut ReclaimBatch| {
-                if number < floor {
-                    *next_log = Some((number, row.key().clone()));
-                    done.more = true;
-                }
+                *next_log = Some((number, row.key().clone()));
+                done.more = true;
             };
             if done.log_rows >= limits.log_rows || done.versions >= limits.versions {
                 stop(&mut next_log, &mut done);
