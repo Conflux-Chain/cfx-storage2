@@ -15,6 +15,20 @@ pub trait TableNameTrait:
         Self::num_tables()
     }
 
+    /// The memory budget of column `col_id`, in MiB. RocksDB sizes the write
+    /// buffers of the column from it (a quarter of it each), and the block
+    /// cache of the db from the sum over all columns (a third of it). By
+    /// default the budgeted columns share 8 GiB and the others get 8 MiB.
+    fn column_memory_budget_mib(col_id: u32) -> usize {
+        const TOTAL_MEMORY_BUDGET: usize = 8 * 1024;
+        const SMALL_COLUMN_MEMORY_BUDGET: usize = 8;
+        if col_id < Self::num_budgeted_tables() {
+            TOTAL_MEMORY_BUDGET / Self::num_budgeted_tables() as usize
+        } else {
+            SMALL_COLUMN_MEMORY_BUDGET
+        }
+    }
+
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String;
 
     /// Returns the cache capacity for a given column, if it is cacheable.

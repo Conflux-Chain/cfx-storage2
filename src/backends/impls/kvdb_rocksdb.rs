@@ -38,31 +38,21 @@ pub struct CacheMetrics {
     pub not_pops: AtomicU64,
 }
 
+/// Opens a database whose columns share 8 GiB of memory budget.
 pub fn open_database<P: AsRef<Path>>(num_cols: u32, path: P) -> Result<kvdb_rocksdb::Database> {
-    open_database_with_budgets(num_cols, num_cols, path)
+    let budget = 8 * 1024 / num_cols as usize;
+    open_database_with_budgets(num_cols, |_| budget, path)
 }
 
-/// Columns `0..num_budgeted` share the total memory budget; each later column
-/// gets [`SMALL_COLUMN_MEMORY_BUDGET`] MiB.
+/// Opens a database with `num_cols` columns, column `i` with a memory budget
+/// of `budget_mib(i)` MiB.
 fn open_database_with_budgets<P: AsRef<Path>>(
     num_cols: u32,
-    num_budgeted: u32,
+    budget_mib: impl Fn(u32) -> usize,
     path: P,
 ) -> Result<kvdb_rocksdb::Database> {
-    const SMALL_COLUMN_MEMORY_BUDGET: usize = 8;
     let mut config = DatabaseConfig::with_columns(num_cols);
-    let total_memory_budget = 8 * 1024;
-    let column_memory_budget = total_memory_budget / num_budgeted as usize;
-    let mut map = HashMap::new();
-    for i in 0..num_cols {
-        let budget = if i < num_budgeted {
-            column_memory_budget
-        } else {
-            SMALL_COLUMN_MEMORY_BUDGET
-        };
-        map.insert(i, budget);
-    }
-    config.memory_budget = map;
+    config.memory_budget = (0..num_cols).map(|i| (i, budget_mib(i))).collect();
 
     let error = match kvdb_rocksdb::Database::open(&config, &path) {
         Ok(db) => return Ok(db),
@@ -310,7 +300,8 @@ pub struct WrappedRocksDb<TN: TableNameTrait> {
 
 impl<TN: TableNameTrait> WrappedRocksDb<TN> {
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        let db = open_database_with_budgets(TN::num_tables(), TN::num_budgeted_tables(), db_path)?;
+        let db =
+            open_database_with_budgets(TN::num_tables(), TN::column_memory_budget_mib, db_path)?;
 
         Ok(Self {
             inner: Arc::new(db),

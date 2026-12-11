@@ -77,6 +77,11 @@ impl HistoricalTables for FlatHistoricalTable {
 }
 
 const COMMIT_ID_CACHE_CAPACITY: usize = 1_000;
+/// The memory budget of a column of the pending db, in MiB: its write buffers
+/// are a quarter of it each. Sharing 8 GiB between its two columns would give
+/// write buffers of 1 GiB. The pending db is read only when the store is
+/// opened and by the pending cleanup, which reads the records it deletes.
+const PENDING_COLUMN_MEMORY_BUDGET_MIB: usize = 1024;
 const HISTORY_INDEX_CACHE_CAPACITY: usize = 120_000;
 
 fn cache_len<T: TableSchema>(cache_any: &dyn Any) -> String {
@@ -164,6 +169,10 @@ pub enum FlatPendingTable {
 impl TableNameTrait for FlatPendingTable {
     fn num_tables() -> u32 {
         2
+    }
+
+    fn column_memory_budget_mib(_col_id: u32) -> usize {
+        PENDING_COLUMN_MEMORY_BUDGET_MIB
     }
 
     fn get_cache_size_for_col(_cache_any: &dyn Any, _col_id: u32) -> String {
