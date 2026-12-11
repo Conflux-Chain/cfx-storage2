@@ -10,12 +10,16 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    thread,
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
+
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-use super::{CommitID, FlatHistoricalTable, FlatPendingTable, FlatStorage};
+use super::{CommitID, FlatHistoricalTable, FlatPendingTable, FlatStorage, HistoryReclaim};
 use crate::{
     backends::impls::kvdb_rocksdb::WrappedRocksDb,
     middlewares::{clear_dir, clear_dir_then_create},
@@ -94,15 +98,100 @@ fn disk_mib(dir: &Path) -> u64 {
     size(dir) / (1 << 20)
 }
 
+/// What the reclamations run in the background did.
+#[derive(Default, Clone)]
+struct ReclaimStats {
+    /// Reclamations run to the end.
+    done: u64,
+    batches: u64,
+    batch_time: Duration,
+    batch_max: Duration,
+    log_rows: u64,
+    versions: u64,
+    /// The time of the last reclamation run to the end, from when it was
+    /// handed over.
+    last_seconds: f64,
+}
+
+/// Runs the reclamations handed to it in a thread, in batches, as a host
+/// would after releasing its lock around the store.
+struct Reclaimer {
+    send: Option<mpsc::Sender<(Instant, HistoryReclaim<WrappedRocksDb<FlatHistoricalTable>>)>>,
+    thread: Option<thread::JoinHandle<()>>,
+    stats: Arc<Mutex<ReclaimStats>>,
+}
+
+impl Reclaimer {
+    fn new() -> Self {
+        let (send, receive) =
+            mpsc::channel::<(Instant, HistoryReclaim<WrappedRocksDb<FlatHistoricalTable>>)>();
+        let stats = Arc::new(Mutex::new(ReclaimStats::default()));
+        let shared = stats.clone();
+        let thread = thread::spawn(move || {
+            for (handed, reclaim) in receive {
+                loop {
+                    let start = Instant::now();
+                    let batch = reclaim.run_batch().unwrap();
+                    let elapsed = start.elapsed();
+                    let mut stats = shared.lock();
+                    stats.batches += 1;
+                    stats.batch_time += elapsed;
+                    stats.batch_max = stats.batch_max.max(elapsed);
+                    stats.log_rows += batch.log_rows as u64;
+                    stats.versions += batch.versions as u64;
+                    if !batch.more {
+                        stats.done += 1;
+                        stats.last_seconds = handed.elapsed().as_secs_f64();
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            send: Some(send),
+            thread: Some(thread),
+            stats,
+        }
+    }
+
+    fn hand(&self, reclaim: HistoryReclaim<WrappedRocksDb<FlatHistoricalTable>>) {
+        self.send
+            .as_ref()
+            .unwrap()
+            .send((Instant::now(), reclaim))
+            .unwrap();
+    }
+
+    /// The stats since the last call.
+    fn take(&self) -> ReclaimStats {
+        let mut stats = self.stats.lock();
+        let taken = stats.clone();
+        *stats = ReclaimStats {
+            last_seconds: stats.last_seconds,
+            ..Default::default()
+        };
+        taken
+    }
+
+    /// Waits for the reclamations handed over to end.
+    fn finish(mut self) -> ReclaimStats {
+        drop(self.send.take());
+        self.thread.take().unwrap().join().unwrap();
+        self.take()
+    }
+}
+
 #[derive(Default)]
 struct Window {
     epochs: u64,
     reads: u64,
     read_time: Duration,
+    read_max: Duration,
     commit_time: Duration,
     commit_max: Duration,
     confirms: u64,
     confirm_time: Duration,
+    confirm_max: Duration,
     snapshot_time: Duration,
     cleanup_time: Duration,
     gcs: u64,
@@ -110,18 +199,34 @@ struct Window {
 }
 
 impl Window {
-    fn print(&self, phase: &str, epoch: u64, dir: &Path) {
+    fn print(&self, phase: &str, epoch: u64, dir: &Path, reclaimed: Option<ReclaimStats>) {
         let per = |d: Duration, n: u64| d.as_secs_f64() / n.max(1) as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let (rss, hwm) = memory_mib();
+        let reclaimed = reclaimed.map_or(String::new(), |r| {
+            format!(
+                " reclaims={} batches={} batch_ms={:.2} batch_max_ms={:.2} log_rows={} \
+                 versions={} last_reclaim_s={:.2}",
+                r.done,
+                r.batches,
+                per(r.batch_time, r.batches) * 1e3,
+                ms(r.batch_max),
+                r.log_rows,
+                r.versions,
+                r.last_seconds,
+            )
+        });
         println!(
-            "{phase} epoch={epoch} read_us={:.2} commit_ms={:.3} commit_max_ms={:.3} confirms={} \
-             confirm_s={:.4} snapshot_s={:.4} cleanup_s={:.4} gcs={} gc_s={:.3} rss_mib={rss} \
-             hwm_mib={hwm} disk_mib={}",
+            "{phase} epoch={epoch} read_us={:.2} read_max_ms={:.3} commit_ms={:.3} \
+             commit_max_ms={:.3} confirms={} confirm_s={:.4} confirm_max_s={:.4} snapshot_s={:.4} \
+             cleanup_s={:.4} gcs={} gc_s={:.3} rss_mib={rss} hwm_mib={hwm} disk_mib={}{reclaimed}",
             per(self.read_time, self.reads) * 1e6,
+            ms(self.read_max),
             per(self.commit_time, self.epochs) * 1e3,
-            self.commit_max.as_secs_f64() * 1e3,
+            ms(self.commit_max),
             self.confirms,
             per(self.confirm_time, self.confirms),
+            self.confirm_max.as_secs_f64(),
             per(self.snapshot_time, self.confirms),
             per(self.cleanup_time, self.confirms),
             self.gcs,
@@ -139,7 +244,9 @@ impl Window {
 /// line every `FLAT_REPORT_EVERY` epochs (1000); at the end, exports the
 /// state of the historical tip. With `FLAT_GC_EVERY` above 0, every that many
 /// epochs (at a confirmation) the history below the last `FLAT_GC_KEEP`
-/// (10000) confirmed heights is collected.
+/// (10000) confirmed heights is collected: the floor is raised (`gc_s`), and
+/// the reclamation runs in another thread, while the epochs go on. Each
+/// read, commit and confirmation is timed: the longest are printed.
 #[test]
 #[ignore]
 fn bench_load() {
@@ -160,6 +267,7 @@ fn bench_load() {
          gc_keep={gc_keep}"
     );
     let mut store = open(&dir);
+    let reclaimer = (gc_every > 0).then(Reclaimer::new);
     let mut rng = StdRng::seed_from_u64(0);
     let mut written = 0u64;
     let mut window = Window::default();
@@ -174,7 +282,9 @@ fn bench_load() {
                 let start = Instant::now();
                 for _ in 0..reads {
                     let k = key(rng.gen_range(0..written));
+                    let one = Instant::now();
                     std::hint::black_box(reader.get(&parent, &k).unwrap());
+                    window.read_max = window.read_max.max(one.elapsed());
                 }
                 window.read_time += start.elapsed();
                 window.reads += reads;
@@ -202,7 +312,9 @@ fn bench_load() {
             let snapshot = store
                 .confirm_deferring_snapshot(epoch - lag, commit_id(epoch))
                 .unwrap();
-            window.confirm_time += start.elapsed();
+            let elapsed = start.elapsed();
+            window.confirm_time += elapsed;
+            window.confirm_max = window.confirm_max.max(elapsed);
             window.confirms += 1;
             let start = Instant::now();
             if let Some(snapshot) = snapshot {
@@ -216,15 +328,30 @@ fn bench_load() {
             window.cleanup_time += start.elapsed();
             if gc_every > 0 && epoch % gc_every == 0 && epoch - lag > gc_keep {
                 let start = Instant::now();
-                store.gc_history(epoch - lag - gc_keep).unwrap();
+                let (_, reclaim) = store
+                    .gc_history_deferring_reclaim(epoch - lag - gc_keep)
+                    .unwrap();
                 window.gc_time += start.elapsed();
                 window.gcs += 1;
+                reclaimer.as_ref().unwrap().hand(reclaim);
             }
         }
         if (epoch + 1) % report_every == 0 {
-            window.print(if fill { "fill" } else { "steady" }, epoch + 1, &dir);
+            let phase = if fill { "fill" } else { "steady" };
+            let reclaimed = reclaimer.as_ref().map(Reclaimer::take);
+            window.print(phase, epoch + 1, &dir, reclaimed);
             window = Window::default();
         }
+    }
+    if let Some(reclaimer) = reclaimer {
+        let r = reclaimer.finish();
+        println!(
+            "reclaimed reclaims={} batches={} batch_max_ms={:.2} last_reclaim_s={:.2}",
+            r.done,
+            r.batches,
+            r.batch_max.as_secs_f64() * 1e3,
+            r.last_seconds
+        );
     }
 
     let (tip, height) = store.historical_tip().unwrap().unwrap();
@@ -344,6 +471,139 @@ fn bench_export() {
     }
 }
 
+/// Collections after an import: a state of `FLAT_KEYS` keys (100M) imported
+/// in chunks of `FLAT_IMPORT_CHUNK` keys (100000) at height 1000; then
+/// `FLAT_EPOCHS` epochs (3000) on it, each reading `FLAT_READS` keys (500) at
+/// its parent, the checkout, and writing `FLAT_WRITES` keys (200); every 50
+/// epochs, the commits more than 100 epochs old are confirmed. Every
+/// `FLAT_GC_EVERY` epochs (500), the floor is raised to `FLAT_GC_KEEP` (1000)
+/// heights below the confirmed ones, and the reclamation runs in another
+/// thread while the epochs go on: the floor passes the import height at the
+/// first collection. Prints a line every `FLAT_REPORT_EVERY` epochs (100),
+/// with the longest read, commit, confirmation and batch of reclamation.
+#[test]
+#[ignore]
+fn bench_import_gc() {
+    let keys = env("FLAT_KEYS", 100_000_000);
+    let chunk = env("FLAT_IMPORT_CHUNK", 100_000);
+    let epochs = env("FLAT_EPOCHS", 3_000);
+    let reads = env("FLAT_READS", 500);
+    let writes = env("FLAT_WRITES", 200);
+    let gc_every = env("FLAT_GC_EVERY", 500);
+    let gc_keep = env("FLAT_GC_KEEP", 1_000);
+    let report_every = env("FLAT_REPORT_EVERY", 100);
+    let (lag, confirm_every, base_height) = (100, 50, 1000);
+    let dir = bench_dir("import_gc");
+    println!(
+        "keys={keys} chunk={chunk} epochs={epochs} reads={reads} writes={writes} \
+         gc_every={gc_every} gc_keep={gc_keep} lag={lag} confirm_every={confirm_every}"
+    );
+    let mut store = open(&dir);
+    let mut rng = StdRng::seed_from_u64(3);
+
+    let start = Instant::now();
+    let import = store
+        .begin_import(commit_id(base_height), base_height)
+        .unwrap();
+    let mut i = 0;
+    while i < keys {
+        let end = (i + chunk).min(keys);
+        let items: Vec<_> = (i..end)
+            .map(|i| (key(i), Box::from(&rng.gen::<[u8; 32]>()[..])))
+            .collect();
+        store.import_chunk(&import, items).unwrap();
+        i = end;
+    }
+    store.finish_import(import).unwrap();
+    let (rss, hwm) = memory_mib();
+    println!(
+        "import keys={keys} seconds={:.1} rss_mib={rss} hwm_mib={hwm} disk_mib={}",
+        start.elapsed().as_secs_f64(),
+        disk_mib(&dir)
+    );
+
+    let reclaimer = Reclaimer::new();
+    let mut window = Window::default();
+    for e in 0..epochs {
+        let height = base_height + 1 + e;
+        let parent = commit_id(height - 1);
+        store.checkout_current(parent).ok();
+        let reader = store.as_reader().unwrap();
+        let start = Instant::now();
+        for _ in 0..reads {
+            let k = key(rng.gen_range(0..keys));
+            let one = Instant::now();
+            std::hint::black_box(reader.get(&parent, &k).unwrap());
+            window.read_max = window.read_max.max(one.elapsed());
+        }
+        window.read_time += start.elapsed();
+        window.reads += reads;
+        drop(reader);
+
+        let changes: Vec<_> = (0..writes)
+            .map(|_| (key(rng.gen_range(0..keys)), value(&mut rng)))
+            .collect();
+        let start = Instant::now();
+        store
+            .commit(Some(parent), commit_id(height), changes)
+            .unwrap();
+        let elapsed = start.elapsed();
+        window.commit_time += elapsed;
+        window.commit_max = window.commit_max.max(elapsed);
+        window.epochs += 1;
+
+        if e % confirm_every == 0 && e >= lag {
+            let start = Instant::now();
+            let snapshot = store
+                .confirm_deferring_snapshot(height - lag, commit_id(height))
+                .unwrap();
+            let elapsed = start.elapsed();
+            window.confirm_time += elapsed;
+            window.confirm_max = window.confirm_max.max(elapsed);
+            window.confirms += 1;
+            let start = Instant::now();
+            if let Some(snapshot) = snapshot {
+                snapshot.run().unwrap();
+            }
+            window.snapshot_time += start.elapsed();
+            let start = Instant::now();
+            if let Some(cleanup) = store.pending_cleanup().unwrap() {
+                cleanup.run().unwrap();
+            }
+            window.cleanup_time += start.elapsed();
+            if e % gc_every == 0 && e >= lag + gc_keep {
+                let floor = height - lag - gc_keep;
+                let start = Instant::now();
+                let (applied, reclaim) = store.gc_history_deferring_reclaim(floor).unwrap();
+                window.gc_time += start.elapsed();
+                window.gcs += 1;
+                println!("gc epoch={} floor={applied}", e + 1);
+                reclaimer.hand(reclaim);
+            }
+        }
+        if (e + 1) % report_every == 0 {
+            window.print("epochs", e + 1, &dir, Some(reclaimer.take()));
+            window = Window::default();
+        }
+    }
+    let r = reclaimer.finish();
+    let (rss, hwm) = memory_mib();
+    println!(
+        "end reclaims={} batches={} batch_max_ms={:.2} last_reclaim_s={:.2} rss_mib={rss} \
+         hwm_mib={hwm} disk_mib={} floor={}",
+        r.done,
+        r.batches,
+        r.batch_max.as_secs_f64() * 1e3,
+        r.last_seconds,
+        disk_mib(&dir),
+        store.history_floor().unwrap(),
+    );
+    drop(store);
+    if env("FLAT_KEEP", 0) == 0 {
+        clear_dir(dir.to_str().unwrap());
+    }
+}
+
 /// A collection that reclaims tombstones: `FLAT_KEYS` keys (10M) written in
 /// `FLAT_FILL_EPOCHS` epochs (1000), then `FLAT_DELETE_EPOCHS` epochs (1000)
 /// each deleting `FLAT_DELETES` keys (2000) and writing `FLAT_WRITES` (200),
@@ -453,5 +713,11 @@ fn rows(store: &Store) -> String {
         .iter_from_start()
         .unwrap()
         .count();
-    format!("index_rows={index} change_rows={changes}")
+    let log = db
+        .view::<super::tables::OverwriteLogTable>()
+        .unwrap()
+        .iter_from_start()
+        .unwrap()
+        .count();
+    format!("index_rows={index} change_rows={changes} log_rows={log}")
 }
