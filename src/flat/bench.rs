@@ -105,6 +105,8 @@ struct Window {
     confirm_time: Duration,
     snapshot_time: Duration,
     cleanup_time: Duration,
+    gcs: u64,
+    gc_time: Duration,
 }
 
 impl Window {
@@ -113,8 +115,8 @@ impl Window {
         let (rss, hwm) = memory_mib();
         println!(
             "{phase} epoch={epoch} read_us={:.2} commit_ms={:.3} commit_max_ms={:.3} confirms={} \
-             confirm_s={:.4} snapshot_s={:.4} cleanup_s={:.4} rss_mib={rss} hwm_mib={hwm} \
-             disk_mib={}",
+             confirm_s={:.4} snapshot_s={:.4} cleanup_s={:.4} gcs={} gc_s={:.3} rss_mib={rss} \
+             hwm_mib={hwm} disk_mib={}",
             per(self.read_time, self.reads) * 1e6,
             per(self.commit_time, self.epochs) * 1e3,
             self.commit_max.as_secs_f64() * 1e3,
@@ -122,6 +124,8 @@ impl Window {
             per(self.confirm_time, self.confirms),
             per(self.snapshot_time, self.confirms),
             per(self.cleanup_time, self.confirms),
+            self.gcs,
+            per(self.gc_time, self.gcs),
             disk_mib(dir),
         );
     }
@@ -133,7 +137,9 @@ impl Window {
 /// writing `FLAT_WRITES` keys (200); every `FLAT_CONFIRM_EVERY` epochs (50),
 /// the commits more than `FLAT_LAG` (100) epochs old are confirmed. Prints a
 /// line every `FLAT_REPORT_EVERY` epochs (1000); at the end, exports the
-/// state of the historical tip.
+/// state of the historical tip. With `FLAT_GC_EVERY` above 0, every that many
+/// epochs (at a confirmation) the history below the last `FLAT_GC_KEEP`
+/// (10000) confirmed heights is collected.
 #[test]
 #[ignore]
 fn bench_load() {
@@ -145,10 +151,13 @@ fn bench_load() {
     let lag = env("FLAT_LAG", 100);
     let confirm_every = env("FLAT_CONFIRM_EVERY", 50);
     let report_every = env("FLAT_REPORT_EVERY", 1_000);
+    let gc_every = env("FLAT_GC_EVERY", 0);
+    let gc_keep = env("FLAT_GC_KEEP", 10_000);
     let dir = bench_dir("load");
     println!(
         "keys={keys} fill_epochs={fill_epochs} steady_epochs={steady_epochs} reads={reads} \
-         writes={writes} lag={lag} confirm_every={confirm_every}"
+         writes={writes} lag={lag} confirm_every={confirm_every} gc_every={gc_every} \
+         gc_keep={gc_keep}"
     );
     let mut store = open(&dir);
     let mut rng = StdRng::seed_from_u64(0);
@@ -205,6 +214,12 @@ fn bench_load() {
                 cleanup.run().unwrap();
             }
             window.cleanup_time += start.elapsed();
+            if gc_every > 0 && epoch % gc_every == 0 && epoch - lag > gc_keep {
+                let start = Instant::now();
+                store.gc_history(epoch - lag - gc_keep).unwrap();
+                window.gc_time += start.elapsed();
+                window.gcs += 1;
+            }
         }
         if (epoch + 1) % report_every == 0 {
             window.print(if fill { "fill" } else { "steady" }, epoch + 1, &dir);
