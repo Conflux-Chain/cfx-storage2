@@ -41,18 +41,21 @@ pub struct CacheMetrics {
 /// Opens a database whose columns share 8 GiB of memory budget.
 pub fn open_database<P: AsRef<Path>>(num_cols: u32, path: P) -> Result<kvdb_rocksdb::Database> {
     let budget = 8 * 1024 / num_cols as usize;
-    open_database_with_budgets(num_cols, |_| budget, path)
+    open_database_with_budgets(num_cols, |_| budget, None, path)
 }
 
 /// Opens a database with `num_cols` columns, column `i` with a memory budget
-/// of `budget_mib(i)` MiB.
+/// of `budget_mib(i)` MiB, and a WAL of at most `max_wal_mib` MiB (see
+/// [`TableNameTrait::max_total_wal_size_mib`]).
 fn open_database_with_budgets<P: AsRef<Path>>(
     num_cols: u32,
     budget_mib: impl Fn(u32) -> usize,
+    max_wal_mib: Option<u64>,
     path: P,
 ) -> Result<kvdb_rocksdb::Database> {
     let mut config = DatabaseConfig::with_columns(num_cols);
     config.memory_budget = (0..num_cols).map(|i| (i, budget_mib(i))).collect();
+    config.max_total_wal_size = max_wal_mib.map(|mib| mib << 20);
 
     let error = match kvdb_rocksdb::Database::open(&config, &path) {
         Ok(db) => return Ok(db),
@@ -300,8 +303,12 @@ pub struct WrappedRocksDb<TN: TableNameTrait> {
 
 impl<TN: TableNameTrait> WrappedRocksDb<TN> {
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        let db =
-            open_database_with_budgets(TN::num_tables(), TN::column_memory_budget_mib, db_path)?;
+        let db = open_database_with_budgets(
+            TN::num_tables(),
+            TN::column_memory_budget_mib,
+            TN::max_total_wal_size_mib(),
+            db_path,
+        )?;
 
         Ok(Self {
             inner: Arc::new(db),

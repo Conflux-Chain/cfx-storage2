@@ -82,6 +82,12 @@ const COMMIT_ID_CACHE_CAPACITY: usize = 1_000;
 /// write buffers of 1 GiB. The pending db is read only when the store is
 /// opened and by the pending cleanup, which reads the records it deletes.
 const PENDING_COLUMN_MEMORY_BUDGET_MIB: usize = 1024;
+/// The WAL of each db, in MiB, past which RocksDB flushes the columns that
+/// hold its oldest file. The commit tables take a row per commit and would
+/// fill their write buffers only after a very long time; until they flush,
+/// RocksDB keeps every WAL file written since, which then grows by the writes
+/// of all columns.
+const MAX_TOTAL_WAL_SIZE_MIB: u64 = 1024;
 const HISTORY_INDEX_CACHE_CAPACITY: usize = 120_000;
 
 fn cache_len<T: TableSchema>(cache_any: &dyn Any) -> String {
@@ -100,6 +106,10 @@ impl TableNameTrait for FlatHistoricalTable {
     /// The readable ranges and the import marker are small.
     fn num_budgeted_tables() -> u32 {
         4
+    }
+
+    fn max_total_wal_size_mib() -> Option<u64> {
+        Some(MAX_TOTAL_WAL_SIZE_MIB)
     }
 
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String {
@@ -173,6 +183,10 @@ impl TableNameTrait for FlatPendingTable {
 
     fn column_memory_budget_mib(_col_id: u32) -> usize {
         PENDING_COLUMN_MEMORY_BUDGET_MIB
+    }
+
+    fn max_total_wal_size_mib() -> Option<u64> {
+        Some(MAX_TOTAL_WAL_SIZE_MIB)
     }
 
     fn get_cache_size_for_col(_cache_any: &dyn Any, _col_id: u32) -> String {

@@ -29,6 +29,13 @@ pub trait TableNameTrait:
         }
     }
 
+    /// The WAL size, in MiB, past which RocksDB flushes the columns that hold
+    /// its oldest file. `None`: RocksDB's default, four times the write
+    /// buffers of all columns.
+    fn max_total_wal_size_mib() -> Option<u64> {
+        None
+    }
+
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String;
 
     /// Returns the cache capacity for a given column, if it is cacheable.
