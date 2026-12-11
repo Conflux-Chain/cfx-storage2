@@ -15,6 +15,20 @@ use crate::backends::TableIter;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct ChangeKey<C: Copy, K: Clone>(C, K);
 
+impl<C: Copy, K: Clone> ChangeKey<C, K> {
+    pub fn new(commit: C, key: K) -> Self {
+        Self(commit, key)
+    }
+
+    pub fn commit(&self) -> C {
+        self.0
+    }
+
+    pub fn key(&self) -> &K {
+        &self.1
+    }
+}
+
 pub struct KeyValueStoreBulks<'db, T: TableSchema>(TableReader<'db, T>);
 
 impl<'db, T: TableSchema> KeyValueStoreBulks<'db, T> {

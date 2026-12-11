@@ -14,6 +14,9 @@
 #[cfg(test)]
 mod bench;
 mod error;
+mod gc;
+#[cfg(test)]
+mod gc_tests;
 mod history;
 mod import;
 #[cfg(test)]
@@ -27,6 +30,7 @@ mod tests;
 mod value;
 
 pub use error::{FlatError, Result};
+pub use gc::{HistoryReclaim, ReclaimBatch};
 pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};
 pub use import::FlatImport;
 pub use storage::{FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};

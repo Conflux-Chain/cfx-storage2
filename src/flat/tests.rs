@@ -8,7 +8,8 @@ use std::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::{
-    storage::CrashPoint, CommitID, FlatError, FlatHistoricalTable, FlatPendingTable, FlatStorage,
+    gc::BatchLimits, storage::CrashPoint, CommitID, FlatError, FlatHistoricalTable,
+    FlatPendingTable, FlatStorage,
 };
 use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
@@ -315,7 +316,29 @@ fn run<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>
                 }
                 let top = model.history.len() as u64 - 1;
                 let floor = rng.gen_range(model.floor..=top);
-                let applied = store.gc_history(floor).unwrap();
+                // At once, or the floor first and the reclamation run, run
+                // in part, or dropped (its work left for the next one).
+                let applied = match rng.gen_range(0..4) {
+                    0 => store.gc_history(floor).unwrap(),
+                    choice => {
+                        let (applied, reclaim) = store.gc_history_deferring_reclaim(floor).unwrap();
+                        let reclaim = reclaim.with_limits(BatchLimits {
+                            log_rows: 3,
+                            versions: 4,
+                            commits: 2,
+                        });
+                        match choice {
+                            1 => reclaim.run().unwrap(),
+                            2 => {
+                                for _ in 0..rng.gen_range(0..3) {
+                                    reclaim.run_batch().unwrap();
+                                }
+                            }
+                            _ => drop(reclaim),
+                        }
+                        applied
+                    }
+                };
                 done[1] += (floor > model.floor) as usize;
                 model.floor = model.floor.max(floor);
                 assert_eq!(applied, model.floor);

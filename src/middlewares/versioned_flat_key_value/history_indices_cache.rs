@@ -28,13 +28,15 @@ impl<T: VersionedKeyValueSchema> HistoryIndexCache<T> {
         }
     }
 
+    /// Adds the version `version_number` of `k`; returns whether `k` had a
+    /// version before it.
     pub fn insert(
         &mut self,
         k: T::Key,
         v: Option<T::Value>,
         version_number: HistoryNumber,
         db: &dyn TableRead<HistoryIndicesTable<T>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let entry = match self.cache.entry(k) {
             Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
             Entry::Vacant(vacant_entry) => {
@@ -52,7 +54,7 @@ impl<T: VersionedKeyValueSchema> HistoryIndexCache<T> {
                             latest: HistoryIndices::new(version_number, v),
                             previous_entries: Vec::new(),
                         });
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
@@ -65,7 +67,7 @@ impl<T: VersionedKeyValueSchema> HistoryIndexCache<T> {
             entry.previous_entries.push(new_previous);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     // Convert cache entries into write batch

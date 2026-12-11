@@ -77,6 +77,17 @@ pub type VersionedStoreCache<Schema, P> = VersionedMap<PendingKeyValueConfig<Sch
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct HistoryIndexKey<K: Clone>(K, HistoryNumber);
 
+impl<K: Clone> HistoryIndexKey<K> {
+    pub fn key(&self) -> &K {
+        &self.0
+    }
+
+    /// The version specifier: the end of a previous record, or [`LATEST`].
+    pub fn end(&self) -> HistoryNumber {
+        self.1
+    }
+}
+
 pub type HistoryChangeKey<K> = ChangeKey<HistoryNumber, K>;
 
 impl<K: Clone> HistoryIndexKey<K> {
@@ -779,6 +790,11 @@ fn get_versioned_key_latest_with_version<'db, T: VersionedKeyValueSchema>(
 
 /// Like [`get_versioned_key_previous`], but also returns the history number at which
 /// the returned value was written (the value is `None` if that change deleted the key).
+///
+/// A version whose change row is missing reads as `None`, not as an error: a
+/// collection of the flat store may remove a tombstone below its floor while a
+/// read at the floor or above holds the index record naming it (see
+/// `crate::flat`'s collection). Reading `None` there is what the tombstone read.
 fn get_versioned_key_previous_with_version<'db, T: VersionedKeyValueSchema>(
     query_version_number: HistoryNumber,
     key: &T::Key,
@@ -1077,6 +1093,26 @@ pub fn confirm_maps_at_heights_to_history<
     to_confirm_maps: impl IntoIterator<Item = (u64, HashMap<T::Key, impl Into<Option<T::Value>>>)>,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<()> {
+    confirm_maps_at_heights_to_history_noting::<D, T>(
+        db,
+        to_confirm_maps,
+        historical_write_schema,
+        |_, _, _, _| {},
+    )
+}
+
+/// Like [`confirm_maps_at_heights_to_history`], and calls `note` on each
+/// change confirmed: its history number, its key, its value, and whether the
+/// key had a version before it.
+pub fn confirm_maps_at_heights_to_history_noting<
+    D: DatabaseTrait<T::HistoricalTableName>,
+    T: VersionedKeyValueSchema,
+>(
+    db: Arc<D>,
+    to_confirm_maps: impl IntoIterator<Item = (u64, HashMap<T::Key, impl Into<Option<T::Value>>>)>,
+    historical_write_schema: &D::WriteSchema,
+    mut note: impl FnMut(HistoryNumber, &T::Key, Option<&T::Value>, bool),
+) -> Result<()> {
     let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
     let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
 
@@ -1094,12 +1130,13 @@ pub fn confirm_maps_at_heights_to_history<
             .into_iter()
             .map(|(k, v)| {
                 let value = v.into();
-                history_index_cache.insert(
+                let had_previous = history_index_cache.insert(
                     k.clone(),
                     value.clone(),
                     history_number,
                     &*history_index_table,
                 )?;
+                note(history_number, &k, value.as_ref(), had_previous);
                 Ok((k, value))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1261,98 +1298,185 @@ pub fn gc_history_below<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKe
 
     let mut kept = std::collections::BTreeSet::new();
     for key in keys.into_keys() {
-        // The records up to the first one reaching `floor`, with their versions.
-        let mut records = vec![];
-        for item in history_index_table.iter(&HistoryIndexKey(key.clone(), 0))? {
-            let (index_key, record) = item?;
-            let HistoryIndexKey(record_key, end) = index_key.as_ref();
-            if *record_key != key {
-                break;
-            }
-            let record = record.into_owned();
-            let versions = record.collect_versions_le(*end, *end)?;
-            let reaches = *end >= floor;
-            records.push((*end, record, versions));
-            if reaches {
-                break;
+        let collected = gc_key_below::<D, T>(
+            &history_index_table,
+            &change_history_table,
+            &key,
+            floor,
+            usize::MAX,
+            historical_write_schema,
+        )?;
+        let last_le_floor = collected.last_le_floor.ok_or_else(|| {
+            StorageError::CorruptedHistoryIndices(format!(
+                "a change below history number {floor} without an index record"
+            ))
+        })?;
+        if collected.kept && last_le_floor < floor && last_le_floor >= first && counts(&key) {
+            kept.insert(last_le_floor);
+        }
+    }
+    Ok(kept)
+}
+
+/// What [`gc_key_below`] did to a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCollection {
+    /// The last version of the key at or below `floor`; `None` if it has none
+    /// (nothing was done). `None` too when the collection stopped early (see
+    /// [`Self::done`]).
+    pub last_le_floor: Option<HistoryNumber>,
+    /// Whether that version stays (it is not a tombstone below `floor`).
+    pub kept: bool,
+    /// Whether the key holds no garbage below `floor` any more; `false` if the
+    /// collection stopped at `max_removed` versions, the oldest ones.
+    pub done: bool,
+    /// The number of versions removed.
+    pub removed: usize,
+}
+
+/// Garbage-collects the history of `key` below history number `floor`, as
+/// [`gc_history_below`] does for each key: of its versions below `floor`, only
+/// the last one stays if it has none at `floor`, and that one goes too if it
+/// is a tombstone. Removes at most `max_removed` versions, the oldest ones: if
+/// there are more, [`KeyCollection::done`] is `false` and a later call removes
+/// the rest. Reads only the index records of `key` holding the versions it
+/// removes and the first one reaching `floor`.
+///
+/// The versions it removes are not read at `floor` and above: a read there
+/// finds the version it reads in the index (or, from an index record read
+/// before this collection, finds a removed tombstone, whose change row is
+/// gone: it reads `None`, the value of a tombstone).
+pub fn gc_key_below<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKeyValueSchema>(
+    history_index_table: &TableReader<'_, HistoryIndicesTable<T>>,
+    change_history_table: &KeyValueStoreBulks<'_, HistoryChangeTable<T>>,
+    key: &T::Key,
+    floor: HistoryNumber,
+    max_removed: usize,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<KeyCollection> {
+    // The records up to the first one reaching `floor`, with their versions;
+    // fewer if their versions at or below `floor` are more than `max_removed`
+    // already, and none of them reaches `floor`. A record starts with the end
+    // of the one before: `le_floor` holds each version once, in order.
+    let mut records = vec![];
+    let mut le_floor: Vec<HistoryNumber> = vec![];
+    let mut reached = false;
+    for item in history_index_table.iter(&HistoryIndexKey(key.clone(), 0))? {
+        let (index_key, record) = item?;
+        let HistoryIndexKey(record_key, end) = index_key.as_ref();
+        if record_key != key {
+            break;
+        }
+        let record = record.into_owned();
+        let versions = record.collect_versions_le(*end, *end)?;
+        for v in versions.iter().filter(|v| **v <= floor) {
+            if le_floor.last().map_or(true, |last| last < v) {
+                le_floor.push(*v);
             }
         }
-        let last_le_floor = records
-            .iter()
-            .flat_map(|(_, _, versions)| versions.iter())
-            .filter(|v| **v <= floor)
-            .max()
-            .copied()
-            .ok_or_else(|| {
-                StorageError::CorruptedHistoryIndices(format!(
-                    "a change below history number {floor} without an index record"
-                ))
-            })?;
+        reached = *end >= floor;
+        records.push((*end, record, versions));
+        if reached || le_floor.len() > max_removed {
+            break;
+        }
+    }
+    // Stops at `max_removed` versions, the oldest: the last one at or below
+    // `floor` is above them.
+    let stop_early = || {
+        (
+            le_floor[max_removed],
+            KeyCollection {
+                last_le_floor: None,
+                kept: true,
+                done: false,
+                removed: max_removed,
+            },
+        )
+    };
+    let (keep_from, outcome) = if !reached && le_floor.len() > max_removed {
+        stop_early()
+    } else {
+        let Some(&last_le_floor) = le_floor.last() else {
+            return Ok(KeyCollection {
+                last_le_floor: None,
+                kept: false,
+                done: true,
+                removed: 0,
+            });
+        };
         let reclaim = T::HAS_TOMBSTONES
             && last_le_floor < floor
             && change_history_table
-                .get_versioned_key(&last_le_floor, &key)?
+                .get_versioned_key(&last_le_floor, key)?
                 .is_some_and(|value| T::is_tombstone(&value));
         let keep_from = if reclaim {
             floor
         } else {
             last_le_floor.min(floor)
         };
-        if !reclaim && last_le_floor < floor && last_le_floor >= first && counts(&key) {
-            kept.insert(last_le_floor);
+        let removable = le_floor.iter().filter(|v| **v < keep_from).count();
+        if removable > max_removed {
+            stop_early()
+        } else {
+            let outcome = KeyCollection {
+                last_le_floor: Some(last_le_floor),
+                kept: !reclaim,
+                done: true,
+                removed: removable,
+            };
+            (keep_from, outcome)
         }
+    };
 
-        let mut removed = std::collections::BTreeSet::new();
-        for (end, record, versions) in records {
-            let (old, new): (Vec<u64>, Vec<u64>) =
-                versions.into_iter().partition(|v| *v < keep_from);
-            if old.is_empty() {
-                continue;
-            }
-            removed.extend(old);
-            let index_key = |end| Cow::Owned(HistoryIndexKey(key.clone(), end));
-            // A record whose kept versions are its end alone: the next record
-            // starts with it.
-            let is_latest = matches!(record, HistoryIndices::Latest { .. });
-            if new.is_empty() || (!is_latest && new == [end]) {
-                historical_write_schema.write::<HistoryIndicesTable<T>>((index_key(end), None));
-                continue;
-            }
-            let latest_value = match &record {
-                HistoryIndices::Latest { latest_value, .. } => latest_value.clone(),
-                HistoryIndices::Previous(_) => None,
-            };
-            let mut rebuilt = HistoryIndices::new(new[0], latest_value.clone());
-            let mut writes = vec![];
-            for version in &new[1..] {
-                if let Some(previous) = rebuilt.push(*version, latest_value.clone())? {
-                    writes.push((
-                        previous.end_version_number,
-                        HistoryIndices::Previous(previous.range_encoding),
-                    ));
-                }
-            }
-            let last = match rebuilt {
-                HistoryIndices::Latest { range_encoding, .. } if !is_latest => {
-                    HistoryIndices::Previous(range_encoding)
-                }
-                latest => latest,
-            };
-            writes.push((end, last));
-            for (e, r) in writes {
-                historical_write_schema
-                    .write::<HistoryIndicesTable<T>>((index_key(e), Some(Cow::Owned(r))));
+    let mut removed = std::collections::BTreeSet::new();
+    for (end, record, versions) in records {
+        let (old, new): (Vec<u64>, Vec<u64>) = versions.into_iter().partition(|v| *v < keep_from);
+        if old.is_empty() {
+            continue;
+        }
+        removed.extend(old);
+        let index_key = |end| Cow::Owned(HistoryIndexKey(key.clone(), end));
+        // A record whose kept versions are its end alone: the next record
+        // starts with it.
+        let is_latest = matches!(record, HistoryIndices::Latest { .. });
+        if new.is_empty() || (!is_latest && new == [end]) {
+            historical_write_schema.write::<HistoryIndicesTable<T>>((index_key(end), None));
+            continue;
+        }
+        let latest_value = match &record {
+            HistoryIndices::Latest { latest_value, .. } => latest_value.clone(),
+            HistoryIndices::Previous(_) => None,
+        };
+        let mut rebuilt = HistoryIndices::new(new[0], latest_value.clone());
+        let mut writes = vec![];
+        for version in &new[1..] {
+            if let Some(previous) = rebuilt.push(*version, latest_value.clone())? {
+                writes.push((
+                    previous.end_version_number,
+                    HistoryIndices::Previous(previous.range_encoding),
+                ));
             }
         }
-        for version in removed {
-            change_history_table.commit(
-                version,
-                std::iter::once((key.clone(), None)),
-                historical_write_schema,
-            )?;
+        let last = match rebuilt {
+            HistoryIndices::Latest { range_encoding, .. } if !is_latest => {
+                HistoryIndices::Previous(range_encoding)
+            }
+            latest => latest,
+        };
+        writes.push((end, last));
+        for (e, r) in writes {
+            historical_write_schema
+                .write::<HistoryIndicesTable<T>>((index_key(e), Some(Cow::Owned(r))));
         }
     }
-    Ok(kept)
+    for version in removed {
+        change_history_table.commit(
+            version,
+            std::iter::once((key.clone(), None)),
+            historical_write_schema,
+        )?;
+    }
+    Ok(outcome)
 }
 
 /// Removes the commit id rows of the historical commits at history number

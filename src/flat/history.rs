@@ -46,6 +46,31 @@ pub(super) struct HistoryShared {
     pub rewrites: AtomicU64,
     /// The pinned heights, with their counts.
     pins: Mutex<BTreeMap<u64, usize>>,
+    /// Taken by the writes of the history that read what they rewrite:
+    /// confirmations, truncations, import steps, and the batches of a
+    /// reclamation ([`super::HistoryReclaim`]). Not by the floor's.
+    pub writes: Mutex<ReclaimCursor>,
+}
+
+/// Where a reclamation goes on: the rows of the history below the floor it has
+/// not removed yet are at these keys or above.
+#[derive(Default, Debug)]
+pub(super) struct ReclaimCursor {
+    /// In the overwrite log.
+    pub log: (HistoryNumber, Box<[u8]>),
+    /// In the commit tables.
+    pub commits: HistoryNumber,
+}
+
+impl ReclaimCursor {
+    /// Back to `first` at most, after the history from `first` up was removed:
+    /// what is written there next may be below the floor one day.
+    pub fn rewind_to(&mut self, first: HistoryNumber) {
+        if self.log.0 > first {
+            self.log = (first, Box::default());
+        }
+        self.commits = self.commits.min(first);
+    }
 }
 
 impl HistoryShared {

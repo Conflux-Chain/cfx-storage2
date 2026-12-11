@@ -12,7 +12,7 @@ use crate::{
     middlewares::{
         self,
         table_schema::{HistoryIndicesTable, VersionedKeyValueSchema},
-        HistoricalTables,
+        ChangeKey, HistoricalTables, HistoryNumber,
     },
 };
 
@@ -27,9 +27,12 @@ pub enum FlatHistoricalTable {
     ReadableRange,
     /// The import being written, if any.
     ImportInProgress,
+    /// The changes that make garbage once the floor is above them, see
+    /// [`OverwriteLogTable`].
+    OverwriteLog,
 }
 
-const HISTORICAL_TABLES: [FlatHistoricalTable; 6] = {
+const HISTORICAL_TABLES: [FlatHistoricalTable; 7] = {
     use FlatHistoricalTable::*;
     [
         CommitId,
@@ -38,6 +41,7 @@ const HISTORICAL_TABLES: [FlatHistoricalTable; 6] = {
         HistoryIndex,
         ReadableRange,
         ImportInProgress,
+        OverwriteLog,
     ]
 };
 
@@ -65,6 +69,22 @@ impl VersionedKeyValueSchema for FlatKeyValues {
     }
 }
 
+/// The overwrite log: a row (history number, key) for each change confirmed
+/// to history that overwrites or deletes a version of the key, or that is a
+/// deletion itself (a tombstone). Once the floor is above the row, the
+/// versions it makes garbage can go: the history collection reads this table
+/// instead of every change below the floor (see [`super::gc`]). The rows have
+/// no value.
+#[derive(Clone, Copy)]
+pub(super) struct OverwriteLogTable;
+
+impl TableSchema for OverwriteLogTable {
+    type TableName = FlatHistoricalTable;
+    const NAME: FlatHistoricalTable = FlatHistoricalTable::OverwriteLog;
+    type Key = ChangeKey<HistoryNumber, Box<[u8]>>;
+    type Value = Box<[u8]>;
+}
+
 pub type CommitIdTable = middlewares::CommitIDSchema<FlatHistoricalTable>;
 pub type HistoryNumberTable = middlewares::HistoryNumberSchema<FlatHistoricalTable>;
 pub type ReadableRangeTable = middlewares::ReadableRangeSchema<FlatHistoricalTable>;
@@ -89,6 +109,14 @@ const PENDING_COLUMN_MEMORY_BUDGET_MIB: usize = 1024;
 /// of all columns.
 const MAX_TOTAL_WAL_SIZE_MIB: u64 = 1024;
 const HISTORY_INDEX_CACHE_CAPACITY: usize = 120_000;
+/// The memory budget of the commit tables, the changes and the indices, in
+/// MiB each: 8 GiB shared between them.
+const MAIN_COLUMN_MEMORY_BUDGET_MIB: usize = 2048;
+/// The memory budget of the overwrite log, in MiB. Its rows are short and
+/// mostly deleted soon after they are written.
+const OVERWRITE_LOG_MEMORY_BUDGET_MIB: usize = 256;
+/// The memory budget of the small tables, in MiB.
+const SMALL_COLUMN_MEMORY_BUDGET_MIB: usize = 8;
 
 fn cache_len<T: TableSchema>(cache_any: &dyn Any) -> String {
     cache_any
@@ -103,9 +131,16 @@ impl TableNameTrait for FlatHistoricalTable {
         HISTORICAL_TABLES.len() as u32
     }
 
-    /// The readable ranges and the import marker are small.
-    fn num_budgeted_tables() -> u32 {
-        4
+    fn column_memory_budget_mib(col_id: u32) -> usize {
+        use FlatHistoricalTable::*;
+        match FlatHistoricalTable::try_from(col_id) {
+            Ok(CommitId | HistoryNumber | HistoryChange | HistoryIndex) => {
+                MAIN_COLUMN_MEMORY_BUDGET_MIB
+            }
+            Ok(OverwriteLog) => OVERWRITE_LOG_MEMORY_BUDGET_MIB,
+            // The readable ranges and the import marker are small.
+            Ok(ReadableRange | ImportInProgress) | Err(()) => SMALL_COLUMN_MEMORY_BUDGET_MIB,
+        }
     }
 
     fn max_total_wal_size_mib() -> Option<u64> {
@@ -164,6 +199,7 @@ impl From<FlatHistoricalTable> for &'static str {
             HistoryIndex => "history_index",
             ReadableRange => "readable_range",
             ImportInProgress => "import_in_progress",
+            OverwriteLog => "overwrite_log",
         }
     }
 }

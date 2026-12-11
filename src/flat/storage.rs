@@ -14,15 +14,13 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
+    gc::{confirm_noting_overwrites, history_floor, remove_log_from},
     history::{
         begin_prefix_iter, prefix_range, readable_history_number, FlatHistory, HistoryShared,
         PrefixIter,
     },
     import::ImportInProgressTable,
-    tables::{
-        CommitIdTable, FlatHistoricalTable, FlatKeyValues, FlatPendingTable, HistoryNumberTable,
-        ReadableRangeTable,
-    },
+    tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable, ReadableRangeTable},
     value::StoredValue,
     FlatError, Result,
 };
@@ -30,8 +28,7 @@ use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, TableRead, WriteSchemaTrait},
     errors::StorageError,
     middlewares::{
-        confirm_ids_to_history, confirm_maps_to_history, gc_history_below,
-        height_to_history_number, historical_tip, history_number_to_height,
+        confirm_ids_to_history, height_to_history_number, historical_tip,
         primitives_clear_pending_schema, primitives_gc_until_height,
         primitives_initialize_empty_schema, primitives_recover_schema,
         primitives_verify_no_newer_records, primitives_verify_schema_is_empty,
@@ -299,9 +296,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
 
     /// The lowest readable height (0 if nothing was ever collected).
     pub fn history_floor(&self) -> Result<u64> {
-        let ranges = self.historical_db.view::<ReadableRangeTable>()?;
-        let first = ranges.iter_from_start()?.next().transpose()?;
-        Ok(first.map_or(0, |(_, start)| *start))
+        history_floor(&self.historical_db)
     }
 
     /// The height of the pending root: the commits at this height and above
@@ -452,19 +447,23 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         }
 
         let historical_write_schema = D::write_schema();
+        let _writes = self.history.writes.lock();
         confirm_ids_to_history::<_, D>(
             self.historical_db.clone(),
             path.start_height,
             &path.commit_ids,
             &historical_write_schema,
         )?;
-        confirm_maps_to_history::<D, FlatKeyValues>(
+        confirm_noting_overwrites(
             self.historical_db.clone(),
-            path.start_height,
-            path.key_value_maps,
+            path.key_value_maps
+                .into_iter()
+                .enumerate()
+                .map(|(delta, map)| (path.start_height + delta as u64, map)),
             &historical_write_schema,
         )?;
         self.historical_db.commit(historical_write_schema)?;
+        drop(_writes);
 
         // Only now that the root change is committed to both dbs may its
         // snapshot be written, see [`DeferredSnapshot`].
@@ -596,7 +595,10 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         write_schema: D::WriteSchema,
     ) -> Result<()> {
         let db = self.historical_db.clone();
+        let history = self.history.clone();
+        let mut cursor = history.writes.lock();
         let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
+        remove_log_from(&db, first, &write_schema)?;
         // An import being written is above the tip: removed too.
         write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
         self.importing = None;
@@ -626,80 +628,12 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
                 .write::<ReadableRangeTable>((Cow::Owned(u64::MAX), Some(Cow::Owned(start))));
         }
         db.commit(write_schema)?;
+        cursor.rewind_to(first);
+        drop(cursor);
         #[cfg(test)]
         if self.crash_at == Some(CrashPoint::TruncateAfterHistoricalCommit) {
             return Err(crashed());
         }
         self.reopen()
-    }
-
-    /// Makes `floor` the lowest readable height, lowered to the historical tip
-    /// and to the lowest pinned height ([`super::HistoryPin`]); returns the
-    /// floor applied. Nothing happens if it is not above the current one.
-    ///
-    /// The history below `floor` goes: for each key changed below it since the
-    /// last collection, the versions below `floor` but the last one (the value
-    /// the state at `floor` reads), and that one too if it is a deletion; the
-    /// commit rows below `floor`. The history at `floor` and above is
-    /// unchanged. Costs time linear in the changes below `floor` since the last
-    /// collection.
-    pub fn gc_history(&mut self, floor: u64) -> Result<u64> {
-        if self.importing.is_some() {
-            return Err(FlatError::ImportInProgress);
-        }
-        let history = self.history.clone();
-        let _rewrite = history.lock.write();
-        let Some((_, tip_height)) = self.historical_tip()? else {
-            return Ok(0);
-        };
-        let mut floor = floor.min(tip_height);
-        if let Some(pinned) = history.lowest_pin() {
-            floor = floor.min(pinned);
-        }
-        let current = self.history_floor()?;
-        if floor <= current {
-            return Ok(current);
-        }
-        let (first, last) = (
-            height_to_history_number(current),
-            height_to_history_number(floor),
-        );
-        let db = self.historical_db.clone();
-        let write_schema = D::write_schema();
-        gc_history_below::<D, FlatKeyValues>(
-            db.clone(),
-            first,
-            last,
-            Box::from(&[][..]),
-            |_| false,
-            &write_schema,
-        )?;
-
-        // The commit rows below the floor; the floor's own stays.
-        for item in db.view::<HistoryNumberTable>()?.iter(&first)? {
-            let (n, c) = item?;
-            if *n >= last {
-                break;
-            }
-            write_schema.write::<HistoryNumberTable>((Cow::Owned(*n), None));
-            write_schema.write::<CommitIdTable>((Cow::Owned(*c), None));
-        }
-
-        // The readable ranges, cut at the floor.
-        let ranges = db.view::<ReadableRangeTable>()?;
-        let mut rows = vec![];
-        for item in ranges.iter_from_start()? {
-            let (end, start) = item?;
-            rows.push((*start, *end));
-        }
-        if rows.is_empty() {
-            rows.push((0, u64::MAX));
-        }
-        for (start, end) in rows {
-            let row = (end >= floor).then(|| Cow::Owned(start.max(floor)));
-            write_schema.write::<ReadableRangeTable>((Cow::Owned(end), row));
-        }
-        db.commit(write_schema)?;
-        Ok(history_number_to_height(last))
     }
 }

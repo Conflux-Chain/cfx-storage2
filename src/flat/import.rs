@@ -16,6 +16,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use super::{
+    gc::confirm_noting_overwrites,
     storage::FlatStorage,
     tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable, ReadableRangeTable},
     value::StoredValue,
@@ -28,8 +29,7 @@ use crate::{
     },
     errors::{DecResult, DecodeError, StorageError},
     middlewares::{
-        confirm_ids_to_history, confirm_maps_at_heights_to_history, height_to_history_number,
-        scan_history,
+        confirm_ids_to_history, height_to_history_number, scan_history,
         table_schema::{HistoryChangeTable, HistoryIndicesTable},
         CommitID, KeyValueStoreBulks,
     },
@@ -182,7 +182,8 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             .map(|(key, value)| (key, StoredValue::value(&value)))
             .collect();
         let write_schema = D::write_schema();
-        confirm_maps_at_heights_to_history::<D, FlatKeyValues>(
+        let _writes = history.writes.lock();
+        confirm_noting_overwrites(
             self.historical_db.clone(),
             [(import.height(), map)],
             &write_schema,
@@ -230,7 +231,8 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
                 )?;
                 if !deletions.is_empty() {
                     let write_schema = D::write_schema();
-                    confirm_maps_at_heights_to_history::<D, FlatKeyValues>(
+                    let _writes = history.writes.lock();
+                    confirm_noting_overwrites(
                         db.clone(),
                         [(marker.height, deletions)],
                         &write_schema,
