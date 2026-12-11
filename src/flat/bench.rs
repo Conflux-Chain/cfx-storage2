@@ -100,6 +100,7 @@ struct Window {
     reads: u64,
     read_time: Duration,
     commit_time: Duration,
+    commit_max: Duration,
     confirms: u64,
     confirm_time: Duration,
     snapshot_time: Duration,
@@ -111,10 +112,12 @@ impl Window {
         let per = |d: Duration, n: u64| d.as_secs_f64() / n.max(1) as f64;
         let (rss, hwm) = memory_mib();
         println!(
-            "{phase} epoch={epoch} read_us={:.2} commit_ms={:.3} confirms={} confirm_s={:.4} \
-             snapshot_s={:.4} cleanup_s={:.4} rss_mib={rss} hwm_mib={hwm} disk_mib={}",
+            "{phase} epoch={epoch} read_us={:.2} commit_ms={:.3} commit_max_ms={:.3} confirms={} \
+             confirm_s={:.4} snapshot_s={:.4} cleanup_s={:.4} rss_mib={rss} hwm_mib={hwm} \
+             disk_mib={}",
             per(self.read_time, self.reads) * 1e6,
             per(self.commit_time, self.epochs) * 1e3,
+            self.commit_max.as_secs_f64() * 1e3,
             self.confirms,
             per(self.confirm_time, self.confirms),
             per(self.snapshot_time, self.confirms),
@@ -180,7 +183,9 @@ fn bench_load() {
         };
         let start = Instant::now();
         store.commit(parent, commit_id(epoch), changes).unwrap();
-        window.commit_time += start.elapsed();
+        let elapsed = start.elapsed();
+        window.commit_time += elapsed;
+        window.commit_max = window.commit_max.max(elapsed);
         window.epochs += 1;
 
         if epoch % confirm_every == 0 && epoch >= lag {
@@ -328,8 +333,9 @@ fn bench_export() {
 /// each deleting `FLAT_DELETES` keys (2000) and writing `FLAT_WRITES` (200),
 /// all confirmed; then one collection with the floor at the tip. Prints the
 /// rows of the history tables and the disk before and after, and the time.
-/// RocksDB frees the space of deleted rows when it compacts them, so the
-/// disk right after the collection does not show the rows it removed.
+/// Then `FLAT_AFTER_EPOCHS` epochs (1000) each writing `FLAT_WRITES` keys,
+/// confirmed every 50, printing the disk every 100: RocksDB frees the space
+/// of removed rows only when it compacts the files that hold them.
 #[test]
 #[ignore]
 fn bench_gc() {
@@ -391,6 +397,21 @@ fn bench_gc() {
         rows(&store),
         disk_mib(&dir)
     );
+    let after_epochs = env("FLAT_AFTER_EPOCHS", 1_000);
+    for epoch in total + 1..=total + after_epochs {
+        let changes: Vec<_> = (0..writes)
+            .map(|_| (key(rng.gen_range(deleted..written)), value(&mut rng)))
+            .collect();
+        store
+            .commit(Some(commit_id(epoch - 1)), commit_id(epoch), changes)
+            .unwrap();
+        if epoch % 50 == 0 {
+            store.confirm(epoch, commit_id(epoch)).unwrap();
+        }
+        if (epoch - total) % 100 == 0 {
+            println!("after epochs={} disk_mib={}", epoch - total, disk_mib(&dir));
+        }
+    }
     drop(store);
     if env("FLAT_KEEP", 0) == 0 {
         clear_dir(dir.to_str().unwrap());
