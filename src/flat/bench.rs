@@ -238,8 +238,9 @@ fn bench_load() {
     );
     let (rss, hwm) = memory_mib();
     println!(
-        "end rss_mib={rss} hwm_mib={hwm} disk_mib={}",
-        disk_mib(&dir)
+        "end rss_mib={rss} hwm_mib={hwm} disk_mib={} {}",
+        disk_mib(&dir),
+        rows(&store)
     );
     drop(store);
     if env("FLAT_KEEP", 0) == 0 {
