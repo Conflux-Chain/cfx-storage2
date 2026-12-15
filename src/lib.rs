@@ -36,3 +36,9 @@ pub use lvmt::{
     SnapshotExport, StateRoot, StateRootParts, EMPTY_AUTH_CHANGE_ROOT, EMPTY_HROOT,
     SNAPSHOT_FORMAT_VERSION,
 };
+/// The errors carried by the variants of [`StorageError`], so that callers can
+/// match on them (e.g. `PendingError::MultipleRootsNotAllowed`).
+pub use middlewares::{
+    BitmapValidationError, BootstrapError, PendingError, PushError, RecoveryError,
+    SnapshotReadError,
+};
