@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 use super::{
-    tables::FlatKeyValues, CommitID, FlatError, FlatHistoricalTable, FlatPendingTable, FlatStorage,
+    gc_tests::assert_fully_reclaimed, tables::FlatKeyValues, CommitID, FlatError,
+    FlatHistoricalTable, FlatImport, FlatPendingTable, FlatStorage,
 };
 use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
@@ -111,6 +112,18 @@ fn import<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTab
     height: u64,
     state: &State,
 ) {
+    let import = import_chunks(rng, store, commit, height, state);
+    store.finish_import(import).unwrap();
+}
+
+/// [`import`] but for finishing.
+fn import_chunks<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>>(
+    rng: &mut StdRng,
+    store: &mut FlatStorage<D, P>,
+    commit: CommitID,
+    height: u64,
+    state: &State,
+) -> FlatImport {
     let import = store.begin_import(commit, height).unwrap();
     let items: Vec<_> = state.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut chunks: Vec<Vec<_>> = items
@@ -121,7 +134,7 @@ fn import<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTab
     for chunk in chunks {
         store.import_chunk(&import, chunk).unwrap();
     }
-    store.finish_import(import).unwrap();
+    import
 }
 
 fn read_all<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>>(
@@ -241,6 +254,121 @@ fn test_import_above_a_history() {
         check_state(&store, &n, &state, all_keys());
         assert!(store.get(&id(39), &key(50)).is_err());
     }
+}
+
+/// An import above a history of another chain (its base is not an ancestor
+/// of it), finished raising the floor to it: from that batch on, nothing
+/// below it is readable or can be truncated to, also after a stop before the
+/// reclamation; the reclamation then removes the other chain.
+#[test]
+fn test_import_raising_floor_above_another_chain() {
+    for seed in 0..6 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dbs = dbs();
+        let mut store = open(&dbs);
+        let states = history(&mut store, 40);
+        if seed % 2 == 1 {
+            store.gc_history(10).unwrap();
+        }
+        store.commit(Some(ABOVE), id(41), [(key(5), None)]).unwrap();
+
+        // Nothing to do with the base's state.
+        let state = new_state(&mut rng, &states[0]);
+        let n = CommitID::repeat_byte(0xaa);
+        let import = import_chunks(&mut rng, &mut store, n, 90, &state);
+        let (floor, reclaim) = store.finish_import_raising_floor(import).unwrap();
+        assert_eq!(floor, 90);
+        let check = |store: &FlatStorage<_, _>| {
+            assert_eq!(store.historical_tip().unwrap(), Some((n, 90)));
+            assert_eq!(store.history_floor().unwrap(), 90);
+            check_state(store, &n, &state, all_keys());
+            for h in [0, 10, 30, 39] {
+                assert!(store.get(&id(h), &key(50)).is_err());
+            }
+            assert!(store.get(&id(41), &key(5)).is_err());
+        };
+        check(&store);
+        for h in [10, 30, 39, 60] {
+            assert!(store.truncate_history(h).is_err());
+        }
+
+        if seed % 3 == 0 {
+            // A stop before the reclamation.
+            drop(reclaim);
+            drop(store);
+            store = open(&dbs);
+            check(&store);
+            let (floor, reclaim) = store.gc_history_deferring_reclaim(90).unwrap();
+            assert_eq!(floor, 90);
+            reclaim.run().unwrap();
+        } else {
+            reclaim.run().unwrap();
+        }
+        check(&store);
+        assert_fully_reclaimed(&store);
+
+        // It goes on from the import.
+        store.commit(Some(n), id(91), [(key(1500), None)]).unwrap();
+        store.commit(Some(id(91)), id(92), []).unwrap();
+        store.confirm(92, id(92)).unwrap();
+        let mut next = state.clone();
+        next.remove(&key(1500));
+        drop(store);
+        let store = open(&dbs);
+        assert_eq!(store.historical_tip().unwrap(), Some((id(91), 91)));
+        check_state(&store, &id(91), &next, all_keys());
+        check_state(&store, &n, &state, all_keys());
+        assert!(store.get(&id(39), &key(50)).is_err());
+    }
+}
+
+/// Raising the floor at an import stops at a pin, as a collection does; a
+/// collection at the import once the pin is gone removes the rest.
+#[test]
+fn test_import_raising_floor_stops_at_a_pin() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let dbs = dbs();
+    let mut store = open(&dbs);
+    let states = history(&mut store, 40);
+    let history = store.history();
+    let pin = history.pin(&id(30)).unwrap();
+    let state = new_state(&mut rng, &states[0]);
+    let n = CommitID::repeat_byte(0xaa);
+    let import = import_chunks(&mut rng, &mut store, n, 90, &state);
+    let (floor, reclaim) = store.finish_import_raising_floor(import).unwrap();
+    assert_eq!(floor, 30);
+    reclaim.run().unwrap();
+    assert_eq!(store.history_floor().unwrap(), 30);
+    check_state(&store, &n, &state, all_keys());
+    check_state(&store, &id(30), &states[30], (0..80).map(key));
+    check_state(&store, &id(39), &states[39], (0..80).map(key));
+    assert!(store.get(&id(29), &key(50)).is_err());
+    assert_fully_reclaimed(&store);
+
+    drop(pin);
+    drop(history);
+    assert_eq!(store.gc_history(90).unwrap(), 90);
+    check_state(&store, &n, &state, all_keys());
+    assert!(store.get(&id(30), &key(50)).is_err());
+    assert_fully_reclaimed(&store);
+}
+
+/// Into an empty store, raising the floor changes nothing but the floor.
+#[test]
+fn test_import_raising_floor_into_an_empty_store() {
+    let mut rng = StdRng::seed_from_u64(2);
+    let dbs = dbs();
+    let mut store = open(&dbs);
+    let state = new_state(&mut rng, &State::new());
+    let n = CommitID::repeat_byte(0xaa);
+    let import = import_chunks(&mut rng, &mut store, n, 100, &state);
+    let (floor, reclaim) = store.finish_import_raising_floor(import).unwrap();
+    assert_eq!(floor, 100);
+    reclaim.run().unwrap();
+    assert_eq!(store.history_floor().unwrap(), 100);
+    check_state(&store, &n, &state, all_keys());
+    assert_eq!(export_all(&store, &n), state);
+    assert_fully_reclaimed(&store);
 }
 
 /// An import stopped before it is finished: opening the store removes it, and

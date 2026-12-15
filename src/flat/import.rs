@@ -11,12 +11,16 @@
 //!
 //! The chunks hold the state of `N`, not the changes since `L`: finishing
 //! writes a deletion at `N` for every key with a value at `L` that the chunks
-//! did not write.
+//! did not write. The state of `N` does not depend on `L` being an ancestor
+//! of `N`; the history below `N` does: it stays the chain of `L`, read by
+//! height (e.g. [`FlatStorage::truncate_history`]). If `L` may not be an
+//! ancestor of `N`, finish with [`FlatStorage::finish_import_raising_floor`]:
+//! the history below `N` is then not readable from the same batch on.
 
 use std::{borrow::Cow, collections::HashMap};
 
 use super::{
-    gc::confirm_noting_overwrites,
+    gc::{confirm_noting_overwrites, HistoryReclaim},
     storage::FlatStorage,
     tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable, ReadableRangeTable},
     value::StoredValue,
@@ -132,8 +136,8 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// historical tip (or into an empty store); an import being written is
     /// removed first. The pending part stays until the import is finished.
     ///
-    /// The historical tip must be an ancestor of `commit`: truncate the store
-    /// to the common ancestor first otherwise.
+    /// If the historical tip may not be an ancestor of `commit`, finish with
+    /// [`Self::finish_import_raising_floor`] (see the module docs).
     pub fn begin_import(&mut self, commit: CommitID, height: u64) -> Result<FlatImport> {
         self.abort_import()?;
         let history = self.history.clone();
@@ -196,6 +200,29 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// state of the chunks written; the heights between the previous tip and
     /// it are not readable. The pending part starts again on it.
     pub fn finish_import(&mut self, import: FlatImport) -> Result<()> {
+        self.finish(import, false).map(|_| ())
+    }
+
+    /// Like [`Self::finish_import`], but in the same batch also raises the
+    /// floor ([`Self::gc_history_deferring_reclaim`]) to the height of the
+    /// import, lowered to the lowest pinned height
+    /// ([`super::HistoryPin`]): the history below it is not readable once
+    /// this returns, nor after a stop. For an import whose base (the previous
+    /// historical tip) may not be an ancestor of its commit.
+    ///
+    /// Returns the floor applied, and the reclamation of the history below it,
+    /// to run after releasing the lock around the store.
+    pub fn finish_import_raising_floor(
+        &mut self,
+        import: FlatImport,
+    ) -> Result<(u64, HistoryReclaim<D>)> {
+        let floor = self.finish(import, true)?.expect("raised");
+        Ok((floor, self.history_reclaim()))
+    }
+
+    /// Finishes `import`; with `raise_floor`, raises the floor to its height
+    /// (lowered to the lowest pin) and returns it.
+    fn finish(&mut self, import: FlatImport, raise_floor: bool) -> Result<Option<u64>> {
         self.check_session(&import)?;
         let history = self.history.clone();
         let _rewrite = history.lock.write();
@@ -249,27 +276,45 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             &nonempty::NonEmpty::new(marker.commit),
             &write_schema,
         )?;
-        // The readable ranges: the open one ends at the base, and a new open
-        // one starts at the import.
-        if let Some((_, base_height)) = marker.base {
-            let ranges = db.view::<ReadableRangeTable>()?;
-            let open = ranges.get(&u64::MAX)?.map(|start| start.into_owned());
-            let first = ranges.iter_from_start()?.next().transpose()?;
-            let start = match (open, first) {
-                (Some(start), _) => start,
-                // No range written: every height is readable.
-                (None, None) => 0,
-                (None, Some(_)) => return Err(StorageError::ConsistencyCheckFailure.into()),
-            };
-            write_schema
-                .write::<ReadableRangeTable>((Cow::Owned(base_height), Some(Cow::Owned(start))));
+        // The readable ranges `(end, start)`: the open one ends at the base,
+        // and a new open one starts at the import.
+        let ranges = db.view::<ReadableRangeTable>()?;
+        let mut rows = vec![];
+        for item in ranges.iter_from_start()? {
+            let (end, start) = item?;
+            rows.push((*end, *start));
         }
-        write_schema
-            .write::<ReadableRangeTable>((Cow::Owned(u64::MAX), Some(Cow::Owned(marker.height))));
+        if let Some((_, base_height)) = marker.base {
+            let start = match rows.last() {
+                Some(&(u64::MAX, start)) => start,
+                // No range written: every height is readable.
+                None => 0,
+                Some(_) => return Err(StorageError::ConsistencyCheckFailure.into()),
+            };
+            rows.pop();
+            rows.push((base_height, start));
+        }
+        rows.retain(|&(end, _)| end != u64::MAX);
+        rows.push((u64::MAX, marker.height));
+        // Cut at the floor, if raised.
+        let floor = raise_floor.then(|| {
+            history
+                .lowest_pin()
+                .map_or(marker.height, |pin| pin.min(marker.height))
+        });
+        for (end, start) in rows {
+            let row = match floor {
+                Some(floor) if end < floor => None,
+                Some(floor) => Some(Cow::Owned(start.max(floor))),
+                None => Some(Cow::Owned(start)),
+            };
+            write_schema.write::<ReadableRangeTable>((Cow::Owned(end), row));
+        }
         write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
         db.commit(write_schema)?;
         self.importing = None;
-        self.reopen()
+        self.reopen()?;
+        Ok(floor)
     }
 
     /// Removes the import being written, if any: the store goes back to its

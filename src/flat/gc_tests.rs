@@ -138,7 +138,7 @@ fn versions_and_rows<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<Fla
 /// garbage below it, every change row is a version in the index and the
 /// other way round, the overwrite log has no row below it, and no commit is
 /// below it.
-fn assert_fully_reclaimed<
+pub(super) fn assert_fully_reclaimed<
     D: DatabaseTrait<FlatHistoricalTable>,
     P: DatabaseTrait<FlatPendingTable>,
 >(

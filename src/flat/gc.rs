@@ -154,6 +154,16 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         Ok(floor)
     }
 
+    /// The reclamation of the history below the floor as it will be when it
+    /// runs.
+    pub(super) fn history_reclaim(&self) -> HistoryReclaim<D> {
+        HistoryReclaim {
+            db: self.historical_db.clone(),
+            shared: self.history.clone(),
+            limits: BATCH_LIMITS,
+        }
+    }
+
     /// Like [`Self::gc_history`], but only raises the floor, and returns the
     /// reclamation of the history below it, to run after releasing the lock
     /// around the store: it does not need the store. The floor holds once
@@ -166,11 +176,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         if self.importing.is_some() {
             return Err(FlatError::ImportInProgress);
         }
-        let reclaim = HistoryReclaim {
-            db: self.historical_db.clone(),
-            shared: self.history.clone(),
-            limits: BATCH_LIMITS,
-        };
+        let reclaim = self.history_reclaim();
         let history = self.history.clone();
         let _rewrite = history.lock.write();
         let Some((_, tip_height)) = historical_tip(&self.historical_db)? else {
