@@ -30,7 +30,7 @@ mod tests;
 mod value;
 
 pub use error::{FlatError, Result};
-pub use gc::{HistoryReclaim, ReclaimBatch};
+pub use gc::{HistoryReclaim, ReclaimBatch, ReclaimLimits};
 pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};
 pub use import::FlatImport;
 pub use storage::{FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};

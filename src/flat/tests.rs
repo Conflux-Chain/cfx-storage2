@@ -8,7 +8,7 @@ use std::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::{
-    gc::BatchLimits, storage::CrashPoint, CommitID, FlatError, FlatHistoricalTable,
+    gc::ReclaimLimits, storage::CrashPoint, CommitID, FlatError, FlatHistoricalTable,
     FlatPendingTable, FlatStorage,
 };
 use crate::{
@@ -322,7 +322,7 @@ fn run<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>
                     0 => store.gc_history(floor).unwrap(),
                     choice => {
                         let (applied, reclaim) = store.gc_history_deferring_reclaim(floor).unwrap();
-                        let reclaim = reclaim.with_limits(BatchLimits {
+                        let reclaim = reclaim.with_limits(ReclaimLimits {
                             log_rows: 3,
                             versions: 4,
                             commits: 2,

@@ -69,10 +69,13 @@ use crate::{
     },
 };
 
-/// How much a batch of a reclamation does at most.
+/// How much a batch of a reclamation does at most, see
+/// [`HistoryReclaim::with_limits`]. Smaller batches hold the lock of the
+/// writes of the history for less time, so a confirmation waits less for
+/// one; the reclamation takes more batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct BatchLimits {
-    /// Rows of the overwrite log.
+pub struct ReclaimLimits {
+    /// Rows of the overwrite log done.
     pub log_rows: usize,
     /// Versions removed.
     pub versions: usize,
@@ -80,11 +83,16 @@ pub(super) struct BatchLimits {
     pub commits: usize,
 }
 
-const BATCH_LIMITS: BatchLimits = BatchLimits {
-    log_rows: 4096,
-    versions: 16384,
-    commits: 16384,
-};
+impl Default for ReclaimLimits {
+    /// 4096 rows of the overwrite log, 16384 versions, 16384 commits.
+    fn default() -> Self {
+        Self {
+            log_rows: 4096,
+            versions: 16384,
+            commits: 16384,
+        }
+    }
+}
 
 /// Confirms the changes of `maps` (each at its height, increasing) to history
 /// in `write_schema`, writing the rows of the overwrite log they make.
@@ -160,7 +168,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         HistoryReclaim {
             db: self.historical_db.clone(),
             shared: self.history.clone(),
-            limits: BATCH_LIMITS,
+            limits: ReclaimLimits::default(),
         }
     }
 
@@ -219,7 +227,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
 pub struct HistoryReclaim<D: DatabaseTrait<FlatHistoricalTable>> {
     db: Arc<D>,
     shared: Arc<HistoryShared>,
-    limits: BatchLimits,
+    limits: ReclaimLimits,
 }
 
 /// What a batch of a reclamation did.
@@ -244,8 +252,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>> HistoryReclaim<D> {
         Ok(())
     }
 
-    /// Runs one batch: up to 4096 rows of the overwrite log and 16384
-    /// versions, and up to 16384 commits, below the floor as it is now.
+    /// Runs one batch below the floor as it is now, within the limits (by
+    /// default [`ReclaimLimits::default`]; see [`Self::with_limits`]).
+    /// The removal of the versions of one key may be cut between batches.
     pub fn run_batch(&self) -> Result<ReclaimBatch> {
         let mut cursor = self.shared.writes.lock();
         let batch = self.batch(&mut cursor);
@@ -253,10 +262,20 @@ impl<D: DatabaseTrait<FlatHistoricalTable>> HistoryReclaim<D> {
         batch
     }
 
-    #[cfg(test)]
-    pub(super) fn with_limits(mut self, limits: BatchLimits) -> Self {
-        self.limits = limits;
+    /// Sets the limits of each batch. A limit of 0 is taken as 1, so that
+    /// every batch with work left makes progress.
+    pub fn with_limits(mut self, limits: ReclaimLimits) -> Self {
+        self.limits = ReclaimLimits {
+            log_rows: limits.log_rows.max(1),
+            versions: limits.versions.max(1),
+            commits: limits.commits.max(1),
+        };
         self
+    }
+
+    /// The limits of each batch.
+    pub fn limits(&self) -> ReclaimLimits {
+        self.limits
     }
 
     fn batch(&self, cursor: &mut ReclaimCursor) -> Result<ReclaimBatch> {

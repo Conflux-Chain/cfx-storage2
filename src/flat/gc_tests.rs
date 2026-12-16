@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::{
-    gc::BatchLimits,
+    gc::ReclaimLimits,
     tables::{FlatKeyValues, OverwriteLogTable},
     CommitID, FlatHistoricalTable, FlatPendingTable, FlatStorage,
 };
@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-const SMALL: BatchLimits = BatchLimits {
+const SMALL: ReclaimLimits = ReclaimLimits {
     log_rows: 7,
     versions: 5,
     commits: 3,
@@ -437,6 +437,58 @@ fn test_a_reclamation_stopped_goes_on() {
     drop(store);
     clear_dir(h);
     clear_dir(p);
+}
+
+/// Each batch keeps within the limits set; limits of 0 are taken as 1, and
+/// the reclamation still goes to the end; the default limits are those of a
+/// reclamation not given any.
+#[test]
+fn test_reclamations_keep_within_their_limits() {
+    for (limits, applied) in [
+        (SMALL, SMALL),
+        (
+            ReclaimLimits {
+                log_rows: 0,
+                versions: 0,
+                commits: 0,
+            },
+            ReclaimLimits {
+                log_rows: 1,
+                versions: 1,
+                commits: 1,
+            },
+        ),
+    ] {
+        let mut rng = StdRng::seed_from_u64(5);
+        let keys = 20;
+        let all: Vec<_> = (0..keys).map(key).collect();
+        let mut store = mem_store();
+        let states = commit_all(
+            &mut store,
+            0,
+            State::new(),
+            random_changes(&mut rng, 60, keys),
+        );
+        let (floor, reclaim) = store.gc_history_deferring_reclaim(40).unwrap();
+        assert_eq!(floor, 40);
+        assert_eq!(reclaim.limits(), ReclaimLimits::default());
+        let reclaim = reclaim.with_limits(limits);
+        assert_eq!(reclaim.limits(), applied);
+        let mut batches = 0;
+        loop {
+            let batch = reclaim.run_batch().unwrap();
+            assert!(batch.log_rows <= applied.log_rows);
+            assert!(batch.versions <= applied.versions);
+            assert!(batch.commits <= applied.commits);
+            batches += 1;
+            if !batch.more {
+                break;
+            }
+        }
+        assert!(batches > 1);
+        assert_fully_reclaimed(&store);
+        assert_reads(&store, 0, &states, &all);
+    }
 }
 
 /// A truncation removes the rows of the overwrite log it removes the changes
