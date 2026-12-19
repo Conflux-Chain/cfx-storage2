@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::middlewares::versioned_flat_key_value::pending_part::pending_schema::{
     ApplyMap, ApplyRecord, KeyValueMap, LastCommitIdMap, PendingKeyValueSchema, RecoverMap,
@@ -20,11 +20,17 @@ pub(super) struct TreeNode<S: PendingKeyValueSchema> {
     // before current node, the old value of this key is modified by which commit_id,
     // if none, this key is absent before current node
     // here must use CommitID instead of SlabIndex (which may be reused, see slab doc)
-    modifications: RecoverMap<S>,
+    // Never changed once the node is made: shared, so that copying the path of
+    // a root change or a snapshot of the tree copies a pointer per node.
+    modifications: Arc<RecoverMap<S>>,
 }
 
 impl<S: PendingKeyValueSchema> TreeNode<S> {
-    pub fn new_root(commit_id: S::CommitId, modifications: RecoverMap<S>, height: u64) -> Self {
+    pub fn new_root(
+        commit_id: S::CommitId,
+        modifications: Arc<RecoverMap<S>>,
+        height: u64,
+    ) -> Self {
         Self {
             height,
             commit_id,
@@ -38,7 +44,7 @@ impl<S: PendingKeyValueSchema> TreeNode<S> {
         commit_id: S::CommitId,
         parent: SlabIndex,
         height: u64,
-        modifications: RecoverMap<S>,
+        modifications: Arc<RecoverMap<S>>,
     ) -> Self {
         Self {
             height,
@@ -87,6 +93,11 @@ impl<S: PendingKeyValueSchema> TreeNode<S> {
 
     pub fn get_modifications(&self) -> &RecoverMap<S> {
         &self.modifications
+    }
+
+    /// The modifications, shared with the node.
+    pub fn shared_modifications(&self) -> Arc<RecoverMap<S>> {
+        self.modifications.clone()
     }
 
     pub fn get_updates(&self) -> KeyValueMap<S> {

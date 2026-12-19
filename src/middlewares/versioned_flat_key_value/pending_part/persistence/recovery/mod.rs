@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(tree_snapshot_node.node_commit_id, root_cid);
         let mut map_inner = HashMap::new();
         map_inner.insert(map_key_inner, map_value_inner);
-        assert_eq!(tree_snapshot_node.modifications, map_inner);
+        assert_eq!(*tree_snapshot_node.modifications, map_inner);
 
         // Check that no cleanup was performed
         assert!(write_schema_recover.drain().is_empty());

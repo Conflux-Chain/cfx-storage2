@@ -35,10 +35,12 @@ use nonempty::NonEmpty;
 pub use pending_part::snapshot_heights;
 pub use pending_part::TreeWithTracker;
 pub use pending_part::{
-    pending_schema::PendingKeyValueConfig, primitives_clear_pending_schema,
-    primitives_gc_until_height, primitives_initialize_empty_schema, primitives_recover_schema,
+    pending_schema::{PendingKeyValueConfig, RecoverMap},
+    primitives_clear_pending_schema, primitives_gc_until_height,
+    primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, BootstrapError,
-    DeferredSnapshot, PendingError, RecoveryError, SnapshotReadError, CHANGE_ROOTS_PER_SNAPSHOT,
+    CurrentPrune, DeferredSnapshot, Garbage, PendingError, RecoveryError, RootChanged,
+    SnapshotReadError, CHANGE_ROOTS_PER_SNAPSHOT,
 };
 
 #[cfg(any(test, fuzzing))]

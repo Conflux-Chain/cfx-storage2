@@ -4,7 +4,10 @@ use crate::middlewares::{
 };
 
 use super::{PendResult, SlabIndex, Tree};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeSnapshot<S: PendingKeyValueSchema> {
@@ -20,7 +23,8 @@ pub struct TreeSnapshotNode<S: PendingKeyValueSchema> {
     pub node_commit_id: S::CommitId,
     /// Only consider nodes in tree. I.e., for the root, `node_parent_commit_id` is None, rather than the `parent_of_root`.
     pub node_parent_commit_id: Option<S::CommitId>,
-    pub modifications: RecoverMap<S>,
+    /// Shared with the node of the tree it was exported from, if any.
+    pub modifications: Arc<RecoverMap<S>>,
 }
 
 impl<S: PendingKeyValueSchema> Tree<S> {
@@ -47,7 +51,7 @@ impl<S: PendingKeyValueSchema> Tree<S> {
                 node_height: height,
                 node_commit_id: commit_id,
                 node_parent_commit_id: parent_commit_id,
-                modifications: node.get_modifications().clone(),
+                modifications: node.shared_modifications(),
             });
         }
 

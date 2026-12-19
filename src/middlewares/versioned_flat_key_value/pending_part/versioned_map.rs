@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
 
 use crate::backends::DatabaseTrait;
 use crate::middlewares::table_schema::EncodingOrderedKey;
@@ -12,7 +13,7 @@ use super::persistence::DeferredSnapshot;
 use super::tree_with_tracker::TreeWithTracker;
 use super::{
     current_map::CurrentMap,
-    pending_schema::{PendingKeyValueSchema, RecoverRecord, Result as PendResult},
+    pending_schema::{PendingKeyValueSchema, RecoverMap, RecoverRecord, Result as PendResult},
     PendingError,
 };
 
@@ -43,7 +44,9 @@ pub struct VersionedMap<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>
     /// This is purely an optimization for accelerating read operations. The data it holds
     /// is entirely derivable from the `tree_with_tracker`. Consequently, it is not involved
     /// in the persistence logic and is ignored during state recovery.
-    current: RwLock<Option<CurrentMap<S>>>,
+    ///
+    /// Shared with the [`CurrentPrune`]s handed out.
+    current: Arc<RwLock<Option<CurrentMap<S>>>>,
 }
 
 impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P> {
@@ -76,7 +79,7 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P
         VersionedMap {
             db_marker: PhantomData,
             tree_with_tracker: initial_state,
-            current: RwLock::new(None),
+            current: Default::default(),
         }
     }
 
@@ -166,9 +169,12 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P
     ) -> PendResult<()> {
         // let parent to be self.current
         // this step is necessary for computing modifications' last_commit_id.
-        // `&mut self` already rules out concurrent readers, so access the
-        // cache through `get_mut` instead of taking the lock.
-        let current = self.current.get_mut();
+        // A record of the checked-out state may name a commit confirmed since
+        // (see `CurrentPrune`): the link then leads out of the tree, which the
+        // reads take as the history, as for any commit confirmed after the
+        // link was made. The lock is shared only with a `CurrentPrune`.
+        let mut current_guard = self.current.write();
+        let current = &mut *current_guard;
         self.tree_with_tracker
             .tree
             .checkout_current(parent_commit_id, current)?;
@@ -242,6 +248,66 @@ impl<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>> VersionedMap<S, P
         }
 
         Ok(res)
+    }
+
+    /// The commits from the root to the parent of `commit_id`, each with its
+    /// modifications, shared with the tree; `None` if `commit_id` is the root.
+    #[allow(clippy::type_complexity)]
+    pub fn confirmed_path(
+        &self,
+        commit_id: S::CommitId,
+    ) -> PendResult<Option<Vec<(S::CommitId, Arc<RecoverMap<S>>)>>> {
+        self.tree_with_tracker.tree.confirmed_path(commit_id)
+    }
+
+    /// Like [`change_root_deferring_snapshot`](Self::change_root_deferring_snapshot),
+    /// but copies no modifications, and leaves the records of the checked-out
+    /// state written by the confirmed commits: they read the same value as the
+    /// history (see [`CurrentPrune`]), and removing them is returned as a task
+    /// to run after releasing the lock around the store. So it takes time
+    /// growing with the commits removed from the tree, not with the keys they
+    /// changed. The modifications of the commits removed are returned, to free
+    /// outside the lock as well.
+    ///
+    /// Returns the height of the old root and the ids of the confirmed commits.
+    pub fn change_root_by_ids_deferring_snapshot(
+        &mut self,
+        commit_id: S::CommitId,
+        write_schema: &P::WriteSchema,
+    ) -> PendResult<Option<RootChanged<S>>> {
+        let Some((start_height, commit_ids, removed, snapshot)) = self
+            .tree_with_tracker
+            .change_root_by_ids_deferring_snapshot::<P>(commit_id, write_schema)?
+        else {
+            return Ok(None);
+        };
+        // The checked-out state is dropped if its commit is gone, as in
+        // `update_current_after_change_root`, but freed later.
+        let mut dropped_current = None;
+        {
+            let mut guard = self.current.write();
+            if guard
+                .as_ref()
+                .is_some_and(|c| !self.contains_commit_id(&c.get_commit_id()))
+            {
+                dropped_current = guard.take();
+            }
+        }
+        let prune = CurrentPrune {
+            current: self.current.clone(),
+            removed: commit_ids.iter().copied().collect(),
+            from: None,
+        };
+        Ok(Some(RootChanged {
+            start_height,
+            commit_ids,
+            snapshot,
+            prune,
+            garbage: Garbage {
+                _maps: removed,
+                _current: dropped_current,
+            },
+        }))
     }
 
     fn update_current_after_change_root(&mut self) {
@@ -533,6 +599,66 @@ where
     }
 }
 
+/// What [`VersionedMap::change_root_by_ids_deferring_snapshot`] did.
+pub struct RootChanged<S: PendingKeyValueSchema> {
+    /// The height of the old root.
+    pub start_height: u64,
+    /// The confirmed commits, from the old root up.
+    pub commit_ids: Vec<S::CommitId>,
+    /// The snapshot due, if any, see [`DeferredSnapshot`].
+    pub snapshot: Option<DeferredSnapshot<S>>,
+    /// Removing the records of the checked-out state that the confirmed
+    /// commits wrote.
+    pub prune: CurrentPrune<S>,
+    /// What the root change removed from memory, freed when dropped.
+    pub garbage: Garbage<S>,
+}
+
+/// Memory removed from the pending part, freed when this is dropped: drop it
+/// outside the lock around the store.
+pub struct Garbage<S: PendingKeyValueSchema> {
+    _maps: Vec<Arc<RecoverMap<S>>>,
+    _current: Option<CurrentMap<S>>,
+}
+
+/// Removes from the checked-out state the records written by commits
+/// confirmed to history, in chunks, each taking the lock of the checked-out
+/// state for a short time. It holds no borrow of the pending part.
+///
+/// Such a record reads the value the history reads at the parent of the
+/// pending root: its commit is confirmed, and no later commit on the path to
+/// the checked-out commit changed the key (it would have replaced the
+/// record). And the reads of other commits fall back to the history when
+/// the commit of a record is gone from the tree. So the records may stay any
+/// time, and removing one never changes a read: this only frees memory.
+pub struct CurrentPrune<S: PendingKeyValueSchema> {
+    current: Arc<RwLock<Option<CurrentMap<S>>>>,
+    removed: HashSet<S::CommitId>,
+    from: Option<S::Key>,
+}
+
+impl<S: PendingKeyValueSchema> CurrentPrune<S> {
+    /// Looks at `limit` records at most (at least 1); returns whether there is
+    /// more to do. The checked-out state may change in between: what a chunk
+    /// misses because of it is left, see [`CurrentPrune`].
+    pub fn run_chunk(&mut self, limit: usize) -> bool {
+        if self.removed.is_empty() {
+            return false;
+        }
+        let mut guard = self.current.write();
+        let Some(current) = guard.as_mut() else {
+            return false;
+        };
+        self.from = current.prune_chunk(self.from.as_ref(), limit.max(1), &self.removed);
+        self.from.is_some()
+    }
+
+    /// Runs every chunk, of `limit` records at most each.
+    pub fn run(mut self, limit: usize) {
+        while self.run_chunk(limit) {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{primitives_initialize_empty_schema, primitives_verify_schema_is_empty};
@@ -625,7 +751,7 @@ mod tests {
                         },
                     )
                 })
-                .collect();
+                .collect::<super::super::pending_schema::RecoverMap<_>>();
 
             if let Some(parent_commit_id) = parent_commit_id {
                 forward_only_tree

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Deref,
 };
 
@@ -54,6 +54,36 @@ impl<S: PendingKeyValueSchema> CurrentMap<S> {
         for (key, apply) in applys.into_iter() {
             self.map.insert(key, apply);
         }
+    }
+
+    /// Removes the records written by the commits of `removed`, looking at
+    /// `limit` records at most from `from` on (`None`: the first); returns
+    /// where to go on, `None` once the end is reached.
+    pub fn prune_chunk(
+        &mut self,
+        from: Option<&S::Key>,
+        limit: usize,
+        removed: &HashSet<S::CommitId>,
+    ) -> Option<S::Key> {
+        let range = match from {
+            Some(from) => self.map.range(from.clone()..),
+            None => self.map.range(..),
+        };
+        let mut next = None;
+        let mut to_remove = Vec::new();
+        for (seen, (key, record)) in range.enumerate() {
+            if seen == limit {
+                next = Some(key.clone());
+                break;
+            }
+            if removed.contains(&record.commit_id) {
+                to_remove.push(key.clone());
+            }
+        }
+        for key in to_remove {
+            self.map.remove(&key);
+        }
+        next
     }
 
     pub fn update_rerooted(&mut self, tree: &Tree<S>) {

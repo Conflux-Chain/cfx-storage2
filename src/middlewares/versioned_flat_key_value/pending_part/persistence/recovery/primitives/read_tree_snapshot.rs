@@ -82,7 +82,7 @@ pub fn read_tree_from_snapshot_iter<'b, S: PendingKeyValueSchema>(
                         node_height: bn.key_height,
                         node_commit_id: bn.key_commit,
                         node_parent_commit_id: bn.parent_commit_id,
-                        modifications: bn.modifications,
+                        modifications: bn.modifications.into(),
                     });
                 }
 
@@ -141,7 +141,7 @@ pub fn read_tree_from_snapshot_iter<'b, S: PendingKeyValueSchema>(
             node_height: bn.key_height,
             node_commit_id: bn.key_commit,
             node_parent_commit_id: bn.parent_commit_id,
-            modifications: bn.modifications,
+            modifications: bn.modifications.into(),
         });
     }
 

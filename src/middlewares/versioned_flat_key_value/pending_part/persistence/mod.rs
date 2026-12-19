@@ -11,7 +11,7 @@ mod primitive;
 #[cfg(test)]
 pub mod test_util;
 
-use std::{borrow::Cow, iter};
+use std::{borrow::Cow, iter, sync::Arc};
 
 pub use bootstrap::BootstrapError;
 pub use recovery::{primitives::SnapshotReadError, RecoveryError};
@@ -161,8 +161,9 @@ fn write_exported_snapshot<S: PendingKeyValueSchema>(
             modifications_count: n.modifications.len() as u64,
         });
 
-        // NodeMap
-        let maps = n.modifications.into_iter().map({
+        // NodeMap: a copy if the tree still shares them (a deferred snapshot is
+        // written while the tree goes on).
+        let maps = Arc::unwrap_or_clone(n.modifications).into_iter().map({
             move |(key, rec)| {
                 let k = SnapshotKey::<S> {
                     snapshot_root_height,

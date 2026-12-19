@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::backends::DatabaseTrait;
 
 use super::pending_schema::ConfirmedPathInfo;
@@ -92,6 +94,34 @@ impl<S: PendingKeyValueSchema> TreeWithTracker<S> {
             &self.tree,
         );
         Ok(Some((confirmed_path_info, snapshot)))
+    }
+
+    /// Like [`change_root_deferring_snapshot`](Self::change_root_deferring_snapshot),
+    /// but with [`Tree::change_root_by_ids`]: the modifications are not copied.
+    #[allow(clippy::type_complexity)]
+    pub fn change_root_by_ids_deferring_snapshot<P: DatabaseTrait<S::TableName>>(
+        &mut self,
+        commit_id: S::CommitId,
+        write_schema: &P::WriteSchema,
+    ) -> PendResult<
+        Option<(
+            u64,
+            Vec<S::CommitId>,
+            Vec<Arc<RecoverMap<S>>>,
+            Option<DeferredSnapshot<S>>,
+        )>,
+    > {
+        let Some((start_height, commit_ids, removed)) = self.tree.change_root_by_ids(commit_id)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = log_change_root_deferring_snapshot::<S>(
+            write_schema,
+            &mut self.tracker,
+            commit_id,
+            &self.tree,
+        );
+        Ok(Some((start_height, commit_ids, removed, snapshot)))
     }
 
     #[cfg(any(test, fuzzing))]

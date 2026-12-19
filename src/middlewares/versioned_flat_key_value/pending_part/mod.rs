@@ -7,7 +7,7 @@ mod tree_with_tracker;
 pub mod versioned_map;
 
 pub use error::PendingError;
-pub use versioned_map::VersionedMap;
+pub use versioned_map::{CurrentPrune, Garbage, RootChanged, VersionedMap};
 
 #[cfg(test)]
 pub use persistence::snapshot_heights;

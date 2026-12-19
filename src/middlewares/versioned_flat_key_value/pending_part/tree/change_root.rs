@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use nonempty::NonEmpty;
 
 use crate::middlewares::versioned_flat_key_value::pending_part::pending_schema::{
-    ConfirmedPathInfo, KeyValueMap, PendingKeyValueSchema, Result as PendResult,
+    ConfirmedPathInfo, KeyValueMap, PendingKeyValueSchema, RecoverMap, Result as PendResult,
 };
 
 use super::{SlabIndex, Tree};
@@ -67,36 +67,8 @@ impl<S: PendingKeyValueSchema> Tree<S> {
             return Ok(None);
         }
 
-        let old_root_height = self.height_of_root;
-
-        for (ancester, _) in to_commit.iter() {
-            self.discard_inner(*ancester)?;
-        }
-        self.discard_inner(commit_id)?;
-
-        for (ancester, _) in to_commit.iter() {
-            self.detach_node(self.get_slab_index_by_commit_id(*ancester).unwrap())
-        }
-
-        // set new_root as root
-        let new_root = self.get_node_mut_by_slab_index(slab_index);
-        new_root.set_as_root();
-        self.height_of_root = new_root.get_height();
-        let last = to_commit
-            .last()
-            .expect("Logic error: to_commit should be non-empty here.");
-        self.parent_of_root = Some(last.0);
-
-        // Invariant: A real root change must strictly increase the height.
-        assert!(old_root_height < self.height_of_root);
-
-        // self.logger
-        //     .log_change(&self.parent_of_root, self.height_of_root)?;
-
-        // height of old_root
-        let start_height_to_commit = self.height_of_root - to_commit.len() as u64;
-        assert_eq!(start_height_to_commit, old_root_height);
-        let (to_commit_ids, to_commit_maps) = to_commit.into_iter().unzip();
+        let (to_commit_ids, to_commit_maps): (Vec<_>, Vec<_>) = to_commit.into_iter().unzip();
+        let start_height_to_commit = self.reroot(commit_id, &to_commit_ids)?;
 
         Ok(Some(ConfirmedPathInfo {
             start_height: start_height_to_commit,
@@ -105,6 +77,93 @@ impl<S: PendingKeyValueSchema> Tree<S> {
             key_value_maps: NonEmpty::from_vec(to_commit_maps)
                 .expect("Logic error: to_commit_maps should be non-empty here."),
         }))
+    }
+
+    /// The commits from the root to the parent of `commit_id`, each with its
+    /// modifications (shared with the tree, not copied); `None` if
+    /// `commit_id` is the root. The path [`Self::change_root_by_ids`] to
+    /// `commit_id` confirms.
+    #[allow(clippy::type_complexity)]
+    pub fn confirmed_path(
+        &self,
+        commit_id: S::CommitId,
+    ) -> PendResult<Option<Vec<(S::CommitId, Arc<RecoverMap<S>>)>>> {
+        let mut node = self.get_node_by_commit_id(commit_id)?;
+        let mut path = VecDeque::new();
+        while let Some(parent_slab_index) = node.get_parent() {
+            node = self.get_node_by_slab_index(parent_slab_index);
+            path.push_front((node.get_commit_id(), node.shared_modifications()));
+        }
+        Ok((!path.is_empty()).then(|| path.into()))
+    }
+
+    /// Like [`Self::change_root`], but returns only the height of the old root
+    /// and the ids of the commits from it to the parent of `commit_id`: the
+    /// modifications are not copied. The modifications of every commit removed
+    /// from the tree (the confirmed ones and the forks dropped) are returned
+    /// too, so that the caller frees them when it wants. The time it takes
+    /// grows with the commits removed, not with their modifications.
+    #[allow(clippy::type_complexity)]
+    pub fn change_root_by_ids(
+        &mut self,
+        commit_id: S::CommitId,
+    ) -> PendResult<Option<(u64, Vec<S::CommitId>, Vec<Arc<RecoverMap<S>>>)>> {
+        let slab_index = self.get_slab_index_by_commit_id(commit_id)?;
+        let to_commit_ids = self.find_path_ids_only(slab_index);
+        if to_commit_ids.is_empty() {
+            return Ok(None);
+        }
+        // The nodes removed: the path, and the subtrees off it.
+        let mut removed = Vec::new();
+        let mut on_path = slab_index;
+        while let Some(parent) = self.get_node_by_slab_index(on_path).get_parent() {
+            let parent_node = self.get_node_by_slab_index(parent);
+            removed.push(parent_node.shared_modifications());
+            for &child in parent_node.get_children() {
+                if child != on_path {
+                    for idx in self.bfs_subtree(child) {
+                        removed.push(self.get_node_by_slab_index(idx).shared_modifications());
+                    }
+                }
+            }
+            on_path = parent;
+        }
+        let start_height = self.reroot(commit_id, &to_commit_ids)?;
+        Ok(Some((start_height, to_commit_ids, removed)))
+    }
+
+    /// Makes `commit_id` the root: drops the forks off the path to it, and
+    /// the commits of the path `to_commit_ids` (the old root to the parent of
+    /// `commit_id`, non-empty). Returns the height of the old root.
+    fn reroot(&mut self, commit_id: S::CommitId, to_commit_ids: &[S::CommitId]) -> PendResult<u64> {
+        let slab_index = self.get_slab_index_by_commit_id(commit_id)?;
+        let old_root_height = self.height_of_root;
+
+        for ancester in to_commit_ids.iter() {
+            self.discard_inner(*ancester)?;
+        }
+        self.discard_inner(commit_id)?;
+
+        for ancester in to_commit_ids.iter() {
+            self.detach_node(self.get_slab_index_by_commit_id(*ancester).unwrap())
+        }
+
+        // set new_root as root
+        let new_root = self.get_node_mut_by_slab_index(slab_index);
+        new_root.set_as_root();
+        self.height_of_root = new_root.get_height();
+        let last = to_commit_ids
+            .last()
+            .expect("Logic error: to_commit should be non-empty here.");
+        self.parent_of_root = Some(*last);
+
+        // Invariant: A real root change must strictly increase the height.
+        assert!(old_root_height < self.height_of_root);
+
+        // height of old_root
+        let start_height_to_commit = self.height_of_root - to_commit_ids.len() as u64;
+        assert_eq!(start_height_to_commit, old_root_height);
+        Ok(start_height_to_commit)
     }
 
     /// This function discards the siblings of the nodes from the root (excluded) to `commit_id` (included).

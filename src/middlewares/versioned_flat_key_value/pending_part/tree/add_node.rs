@@ -5,6 +5,8 @@ use crate::middlewares::{
     PendingError,
 };
 
+use std::sync::Arc;
+
 use super::{node::TreeNode, Tree};
 
 // methods to support VersionedMap::add_node()
@@ -16,7 +18,7 @@ impl<S: PendingKeyValueSchema> Tree<S> {
         // TODO: Tree's &mut fn should only be invoked by tree_with_tracker
         &mut self,
         commit_id: S::CommitId,
-        modifications: RecoverMap<S>,
+        modifications: impl Into<Arc<RecoverMap<S>>>,
     ) -> PendResult<&RecoverMap<S>> {
         // return error if there is root
         if self.has_root() {
@@ -25,7 +27,7 @@ impl<S: PendingKeyValueSchema> Tree<S> {
         // PendingError::CommitIdAlreadyExists(_) cannot happend because no root <=> no node
 
         // new root
-        let root = TreeNode::new_root(commit_id, modifications, self.height_of_root);
+        let root = TreeNode::new_root(commit_id, modifications.into(), self.height_of_root);
 
         // add root to tree
         let slab_index = self.nodes.insert(root);
@@ -38,7 +40,7 @@ impl<S: PendingKeyValueSchema> Tree<S> {
         &mut self,
         commit_id: S::CommitId,
         parent_commit_id: S::CommitId,
-        modifications: RecoverMap<S>,
+        modifications: impl Into<Arc<RecoverMap<S>>>,
     ) -> PendResult<&RecoverMap<S>> {
         // return error if parent_commit_id does not exist
         let parent_slab_index = self.get_slab_index_by_commit_id(parent_commit_id)?;
@@ -57,7 +59,7 @@ impl<S: PendingKeyValueSchema> Tree<S> {
             commit_id,
             parent_slab_index,
             parent_height + 1,
-            modifications,
+            modifications.into(),
         );
 
         // add node to tree
