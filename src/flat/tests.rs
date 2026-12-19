@@ -1,7 +1,7 @@
 //! The flat store against a model: a map of the state of every commit.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -38,7 +38,7 @@ struct Model {
     /// The historical commits, by height.
     history: Vec<CommitID>,
     /// The pending commits.
-    pending: HashSet<CommitID>,
+    pending: BTreeSet<CommitID>,
     floor: u64,
     next_id: u64,
 }
@@ -103,7 +103,7 @@ impl Model {
         }
         path.reverse();
         self.history.extend(path.iter().copied());
-        let kept: HashSet<_> = self
+        let kept: BTreeSet<_> = self
             .pending
             .iter()
             .copied()
