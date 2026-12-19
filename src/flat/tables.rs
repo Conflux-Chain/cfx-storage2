@@ -30,9 +30,12 @@ pub enum FlatHistoricalTable {
     /// The changes that make garbage once the floor is above them, see
     /// [`OverwriteLogTable`].
     OverwriteLog,
+    /// The latest confirmation whose history was written, see
+    /// [`super::confirm`].
+    ConfirmInProgress,
 }
 
-const HISTORICAL_TABLES: [FlatHistoricalTable; 7] = {
+const HISTORICAL_TABLES: [FlatHistoricalTable; 8] = {
     use FlatHistoricalTable::*;
     [
         CommitId,
@@ -42,6 +45,7 @@ const HISTORICAL_TABLES: [FlatHistoricalTable; 7] = {
         ReadableRange,
         ImportInProgress,
         OverwriteLog,
+        ConfirmInProgress,
     ]
 };
 
@@ -139,7 +143,9 @@ impl TableNameTrait for FlatHistoricalTable {
             }
             Ok(OverwriteLog) => OVERWRITE_LOG_MEMORY_BUDGET_MIB,
             // The readable ranges and the import marker are small.
-            Ok(ReadableRange | ImportInProgress) | Err(()) => SMALL_COLUMN_MEMORY_BUDGET_MIB,
+            Ok(ReadableRange | ImportInProgress | ConfirmInProgress) | Err(()) => {
+                SMALL_COLUMN_MEMORY_BUDGET_MIB
+            }
         }
     }
 
@@ -200,6 +206,7 @@ impl From<FlatHistoricalTable> for &'static str {
             ReadableRange => "readable_range",
             ImportInProgress => "import_in_progress",
             OverwriteLog => "overwrite_log",
+            ConfirmInProgress => "confirm_in_progress",
         }
     }
 }

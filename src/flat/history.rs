@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::Bound,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -50,6 +50,8 @@ pub(super) struct HistoryShared {
     /// confirmations, truncations, import steps, and the batches of a
     /// reclamation ([`super::HistoryReclaim`]). Not by the floor's.
     pub writes: Mutex<ReclaimCursor>,
+    /// Whether a confirmation ([`super::FlatConfirm`]) is alive.
+    pub confirming: AtomicBool,
 }
 
 /// Where a reclamation goes on: the rows of the history below the floor it has

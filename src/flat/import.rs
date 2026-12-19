@@ -17,7 +17,7 @@
 //! ancestor of `N`, finish with [`FlatStorage::finish_import_raising_floor`]:
 //! the history below `N` is then not readable from the same batch on.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, sync::atomic::Ordering};
 
 use super::{
     gc::{confirm_noting_overwrites, HistoryReclaim},
@@ -33,7 +33,7 @@ use crate::{
     },
     errors::{DecResult, DecodeError, StorageError},
     middlewares::{
-        confirm_ids_to_history, height_to_history_number, scan_history,
+        confirm_ids_to_history, height_to_history_number, historical_tip, scan_history,
         table_schema::{HistoryChangeTable, HistoryIndicesTable},
         CommitID, KeyValueStoreBulks,
     },
@@ -138,7 +138,16 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     ///
     /// If the historical tip may not be an ancestor of `commit`, finish with
     /// [`Self::finish_import_raising_floor`] (see the module docs).
+    ///
+    /// Fails with [`FlatError::ConfirmInProgress`] while a confirmation is
+    /// alive, or while the history of one is written and not finished (see
+    /// [`super::FlatConfirm`]): finish it first.
     pub fn begin_import(&mut self, commit: CommitID, height: u64) -> Result<FlatImport> {
+        if self.history.confirming.load(Ordering::Acquire)
+            || historical_tip(&self.historical_db)? != self.historical_tip()?
+        {
+            return Err(FlatError::ConfirmInProgress);
+        }
         self.abort_import()?;
         let history = self.history.clone();
         let _rewrite = history.lock.write();

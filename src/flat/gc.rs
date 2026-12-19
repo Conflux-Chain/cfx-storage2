@@ -63,7 +63,6 @@ use crate::{
     backends::{DatabaseTrait, TableRead, WriteSchemaTrait},
     middlewares::{
         confirm_maps_at_heights_to_history_noting, gc_key_below, height_to_history_number,
-        historical_tip,
         table_schema::{HistoryChangeTable, HistoryIndicesTable},
         ChangeKey, HistoryNumber, KeyValueStoreBulks,
     },
@@ -187,7 +186,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         let reclaim = self.history_reclaim();
         let history = self.history.clone();
         let _rewrite = history.lock.write();
-        let Some((_, tip_height)) = historical_tip(&self.historical_db)? else {
+        // The parent of the pending root: the pending commits read the history
+        // there, even those whose history a confirmation already wrote.
+        let Some((_, tip_height)) = self.historical_tip()? else {
             return Ok((0, reclaim));
         };
         let mut floor = floor.min(tip_height);

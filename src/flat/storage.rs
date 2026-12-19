@@ -14,7 +14,8 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    gc::{confirm_noting_overwrites, history_floor, remove_log_from},
+    confirm::{confirm_marker, historical_commit_at, remove_confirm_marker},
+    gc::{history_floor, remove_log_from},
     history::{
         begin_prefix_iter, prefix_range, readable_history_number, FlatHistory, HistoryShared,
         PrefixIter,
@@ -28,12 +29,11 @@ use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, TableRead, WriteSchemaTrait},
     errors::StorageError,
     middlewares::{
-        confirm_ids_to_history, height_to_history_number, historical_tip,
-        primitives_clear_pending_schema, primitives_gc_until_height,
-        primitives_initialize_empty_schema, primitives_recover_schema,
+        height_to_history_number, historical_tip, primitives_clear_pending_schema,
+        primitives_gc_until_height, primitives_initialize_empty_schema, primitives_recover_schema,
         primitives_verify_no_newer_records, primitives_verify_schema_is_empty,
         readable_range_containing, truncate_history_from, truncate_ids_from, CommitID,
-        DeferredSnapshot, PendingKeyValueConfig, TreeWithTracker, VersionedStore,
+        DeferredSnapshot, PendingKeyValueConfig, RecoveryError, TreeWithTracker, VersionedStore,
         VersionedStoreCache, VersionedStoreReader,
     },
     traits::KeyValueStoreRead,
@@ -47,8 +47,8 @@ pub(super) type PendingSchema = PendingKeyValueConfig<FlatKeyValues, CommitID>;
 ///
 /// Writes take `&mut self`, reads `&self`: share it behind a lock such as
 /// `RwLock`. The long writes return their slow part as a task to run after
-/// releasing the lock ([`Self::confirm_deferring_snapshot`],
-/// [`Self::pending_cleanup`]).
+/// releasing the lock ([`Self::prepare_confirm`] and
+/// [`Self::finish_confirm`], [`Self::pending_cleanup`]).
 pub struct FlatStorage<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> {
     pub(super) historical_db: Arc<D>,
     pub(super) pending_db: Arc<P>,
@@ -73,15 +73,31 @@ pub struct FlatStorage<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<F
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CrashPoint {
-    /// A confirmation, after the pending db is committed.
-    ConfirmAfterPendingCommit,
+    /// A confirmation, after this many batches of its history are committed.
+    ConfirmAfterBatch(usize),
+    /// A confirmation, after its history is all committed, before the
+    /// pending db is.
+    ConfirmBeforePendingCommit,
     /// A truncation, after the historical db is committed.
     TruncateAfterHistoricalCommit,
 }
 
 #[cfg(test)]
-fn crashed() -> FlatError {
+pub(super) fn crashed() -> FlatError {
     StorageError::InvalidConfig("crashed".to_string()).into()
+}
+
+#[cfg(test)]
+fn is_crashed(e: &FlatError) -> bool {
+    matches!(e, FlatError::Storage(StorageError::InvalidConfig(why)) if why == "crashed")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where to stop the confirmation finished by the next opening of a store
+    /// on this thread, see [`FlatStorage::new`].
+    pub(super) static CRASH_ON_OPEN: std::cell::Cell<Option<CrashPoint>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Why [`FlatStorage::from_bootstrap`] clears the pending db.
@@ -120,9 +136,11 @@ impl FlatStorage<WrappedRocksDb<FlatHistoricalTable>, WrappedRocksDb<FlatPending
 impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> FlatStorage<D, P> {
     /// Opens the store:
     /// - with an empty pending db, the pending part starts on the historical tip;
-    /// - otherwise the pending part is recovered from the pending db; a stop
-    ///   between the two commits of a confirmation is undone (the confirmation
-    ///   is not done);
+    /// - otherwise the pending part is recovered from the pending db; after a
+    ///   stop in a confirmation whose history was written in part or in full,
+    ///   the history is ahead of the pending db: the pending part is recovered
+    ///   on the old root and the confirmation is finished (see
+    ///   [`super::confirm`]);
     /// - if the recovery fails (data the recovery cannot explain: a corruption
     ///   or a bug, logged as an error), the pending part is cleared and starts
     ///   on the historical tip.
@@ -144,6 +162,24 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         match Self::from_recovery(historical_db.clone(), pending_db.clone()) {
             Ok(storage) => Ok(storage),
             Err(e) => {
+                // The pending db behind the history: a stop in a confirmation.
+                if matches!(
+                    e,
+                    FlatError::Storage(StorageError::RecoveryError(
+                        RecoveryError::NoValidSnapshotFound
+                    ))
+                ) {
+                    match Self::finish_stopped_confirm(historical_db.clone(), pending_db.clone()) {
+                        Ok(Some(storage)) => return Ok(storage),
+                        Ok(None) => {}
+                        #[cfg(test)]
+                        Err(e) if is_crashed(&e) => return Err(e),
+                        Err(e) => log::error!(
+                            "Failed to finish the confirmation of the flat store stopped \
+                            midway: {e}."
+                        ),
+                    }
+                }
                 log::error!(
                     "Failed to recover the pending part of the flat store: {e}. Clearing it: \
                     ALL UNCONFIRMED COMMITS ARE LOST."
@@ -164,6 +200,56 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
 
     fn from_recovery(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
         let (parent_of_root, height_of_root) = Self::root_from_history(&historical_db)?;
+        Self::from_recovery_at(historical_db, pending_db, parent_of_root, height_of_root)
+    }
+
+    /// If the history is ahead of the pending db, after a stop in a
+    /// confirmation (its marker names a new root above the historical tip,
+    /// and an old root at or below it): recovers the pending part on the old
+    /// root and finishes the confirmation. `None` if the history is not
+    /// ahead of the pending db by a confirmation.
+    fn finish_stopped_confirm(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Option<Self>> {
+        let Some(marker) = confirm_marker(&historical_db)? else {
+            return Ok(None);
+        };
+        let Some((_, tip)) = historical_tip(&historical_db)? else {
+            return Ok(None);
+        };
+        if !(marker.start_height <= tip && tip < marker.new_root_height) {
+            return Ok(None);
+        }
+        let parent_of_root = match marker.start_height {
+            0 => None,
+            height => Some(
+                historical_commit_at(&historical_db, height - 1)?
+                    .ok_or(StorageError::ConsistencyCheckFailure)?,
+            ),
+        };
+        let mut storage = Self::from_recovery_at(
+            historical_db,
+            pending_db,
+            parent_of_root,
+            marker.start_height,
+        )?;
+        #[cfg(test)]
+        {
+            storage.crash_at = CRASH_ON_OPEN.take();
+        }
+        log::warn!(
+            "Finishing the confirmation of the flat store to height {} stopped midway, its \
+            history written up to height {tip}.",
+            marker.new_root_height
+        );
+        storage.resume_confirm(marker.new_root)?;
+        Ok(Some(storage))
+    }
+
+    fn from_recovery_at(
+        historical_db: Arc<D>,
+        pending_db: Arc<P>,
+        parent_of_root: Option<CommitID>,
+        height_of_root: u64,
+    ) -> Result<Self> {
         let write_schema = P::write_schema();
         let tree = primitives_recover_schema::<PendingSchema, P>(
             &pending_db,
@@ -289,9 +375,15 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         self.as_reader()?.checkout_current(commit)
     }
 
-    /// The latest historical commit and its height, if any.
+    /// The latest historical commit and its height, if any: the parent of the
+    /// pending root. The historical db may hold commits above it, still
+    /// pending, while a confirmation writes their history (see
+    /// [`super::confirm`]).
     pub fn historical_tip(&self) -> Result<Option<(CommitID, u64)>> {
-        Ok(historical_tip(&self.historical_db)?)
+        Ok(self
+            .cache
+            .get_parent_of_root()
+            .map(|tip| (tip, self.cache.get_height_of_root() - 1)))
     }
 
     /// The lowest readable height (0 if nothing was ever collected).
@@ -421,58 +513,34 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// confirmations), only copies it in memory and returns it, to write with
     /// [`PendingSnapshot::run`] after releasing the lock around the store.
     ///
-    /// The pending db is committed first, then the historical db. A stop in
-    /// between is undone when the store is opened again: the confirmation is
-    /// not done, and the pending commits are all there.
+    /// The same as [`Self::prepare_confirm`], [`super::FlatConfirm::run`] and
+    /// [`Self::finish_confirm`] in a row, holding the store the whole time.
     pub fn confirm_deferring_snapshot(
         &mut self,
         height: u64,
         pivot: CommitID,
     ) -> Result<Option<PendingSnapshot<P>>> {
-        if self.importing.is_some() {
-            return Err(FlatError::ImportInProgress);
-        }
-        let new_root = self.cache.get_ancestor_commit_at_height(height, pivot)?;
-        let pending_write_schema = P::write_schema();
-        let Some((path, snapshot)) = self
-            .cache
-            .change_root_deferring_snapshot(new_root, &pending_write_schema)?
-        else {
+        let Some(mut confirm) = self.prepare_confirm(height, pivot)? else {
             return Ok(None);
         };
-        self.pending_db.commit(pending_write_schema)?;
-        #[cfg(test)]
-        if self.crash_at == Some(CrashPoint::ConfirmAfterPendingCommit) {
-            return Err(crashed());
-        }
+        confirm.run()?;
+        Ok(self.finish_confirm(confirm)?.into_snapshot())
+    }
 
-        let historical_write_schema = D::write_schema();
-        let _writes = self.history.writes.lock();
-        confirm_ids_to_history::<_, D>(
-            self.historical_db.clone(),
-            path.start_height,
-            &path.commit_ids,
-            &historical_write_schema,
-        )?;
-        confirm_noting_overwrites(
-            self.historical_db.clone(),
-            path.key_value_maps
-                .into_iter()
-                .enumerate()
-                .map(|(delta, map)| (path.start_height + delta as u64, map)),
-            &historical_write_schema,
-        )?;
-        self.historical_db.commit(historical_write_schema)?;
-        drop(_writes);
-
+    /// The snapshot `snapshot` of the pending part, taken by the root change
+    /// just committed to both dbs, to write later.
+    pub(super) fn pending_snapshot(
+        &self,
+        snapshot: DeferredSnapshot<PendingSchema>,
+    ) -> PendingSnapshot<P> {
         // Only now that the root change is committed to both dbs may its
         // snapshot be written, see [`DeferredSnapshot`].
-        Ok(snapshot.map(|snapshot| PendingSnapshot {
+        PendingSnapshot {
             pending_db: self.pending_db.clone(),
             height: self.cache.get_height_of_root(),
             snapshot,
             written_height: self.snapshot_written_height.clone(),
-        }))
+        }
     }
 
     /// The cleanup due on the pending db (old snapshots and their write-ahead
@@ -599,8 +667,10 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         let mut cursor = history.writes.lock();
         let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
         remove_log_from(&db, first, &write_schema)?;
-        // An import being written is above the tip: removed too.
+        // An import being written is above the tip: removed too. So is the
+        // history of a confirmation not finished: it ends.
         write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
+        remove_confirm_marker::<D>(&write_schema);
         self.importing = None;
         truncate_history_from::<D, FlatKeyValues>(
             db.clone(),

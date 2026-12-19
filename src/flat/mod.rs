@@ -13,6 +13,7 @@
 
 #[cfg(test)]
 mod bench;
+mod confirm;
 mod error;
 mod gc;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod tables;
 mod tests;
 mod value;
 
+pub use confirm::{AfterConfirm, ConfirmLimits, FlatConfirm};
 pub use error::{FlatError, Result};
 pub use gc::{HistoryReclaim, ReclaimBatch, ReclaimLimits};
 pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};

@@ -8,8 +8,10 @@ use std::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use super::{
-    gc::ReclaimLimits, storage::CrashPoint, CommitID, FlatError, FlatHistoricalTable,
-    FlatPendingTable, FlatStorage,
+    gc::ReclaimLimits,
+    storage::{CrashPoint, CRASH_ON_OPEN},
+    CommitID, ConfirmLimits, FlatError,
+    FlatHistoricalTable, FlatPendingTable, FlatStorage,
 };
 use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
@@ -247,6 +249,124 @@ fn check<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTabl
     assert_eq!(store.history_floor().unwrap(), model.floor);
 }
 
+/// A commit on a random pending commit (the historical tip if there is none).
+fn random_commit<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>>(
+    rng: &mut StdRng,
+    store: &mut FlatStorage<D, P>,
+    model: &mut Model,
+    keys: u64,
+) {
+    let parent = if model.pending.is_empty() {
+        model.history.last().copied()
+    } else {
+        let pending: Vec<_> = model.pending.iter().copied().collect();
+        Some(pending[rng.gen_range(0..pending.len())])
+    };
+    let changes = gen_changes(rng, keys);
+    let id = model.commit(parent, &changes);
+    store.commit(parent, id, changes).unwrap();
+}
+
+/// A confirmation in its three parts, with small batches, commits, checkouts
+/// and reads in between; dropped after a batch now and then, then resumed,
+/// finished by reopening the store, or ended by a truncation.
+fn confirm_in_parts<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>>(
+    rng: &mut StdRng,
+    store: &mut FlatStorage<D, P>,
+    model: &mut Model,
+    keys: u64,
+    (height, pivot): (u64, CommitID),
+    (historical_db, pending_db): (&Arc<D>, &Arc<P>),
+) {
+    let Some(confirm) = store.prepare_confirm(height, pivot).unwrap() else {
+        model.confirm(height, pivot);
+        return;
+    };
+    assert!(matches!(
+        store.prepare_confirm(height, pivot),
+        Err(FlatError::ConfirmInProgress)
+    ));
+    let mut confirm = confirm.with_limits(ConfirmLimits {
+        changes: rng.gen_range(1..20),
+    });
+    loop {
+        for _ in 0..rng.gen_range(0..3) {
+            match rng.gen_range(0..6) {
+                0..=2 => random_commit(rng, store, model, keys),
+                3 | 4 => {
+                    let pending: Vec<_> = model.pending.iter().copied().collect();
+                    let c = pending[rng.gen_range(0..pending.len())];
+                    store.checkout_current(c).unwrap();
+                }
+                _ => check(store, model, keys),
+            }
+        }
+        if !confirm.run_batch().unwrap() {
+            break;
+        }
+        if rng.gen_bool(0.85) {
+            continue;
+        }
+        let top = model.history.len() as u64;
+        match rng.gen_range(0..4) {
+            // Dropped, then confirmed again.
+            0 => {
+                drop(confirm);
+                model.confirm(height, pivot);
+                store.confirm(height, pivot).unwrap();
+            }
+            // Dropped, then the store reopened: the confirmation is finished.
+            1 => {
+                drop(confirm);
+                model.confirm(height, pivot);
+                *store = FlatStorage::new(historical_db.clone(), pending_db.clone()).unwrap();
+            }
+            // Dropped, then a truncation: it ends.
+            2 if top > model.floor => {
+                drop(confirm);
+                let height = rng.gen_range(model.floor..top);
+                model.truncate(height);
+                store.truncate_history(height).unwrap();
+            }
+            // A truncation while it runs: it ends.
+            _ if top > model.floor => {
+                let height = rng.gen_range(model.floor..top);
+                model.truncate(height);
+                store.truncate_history(height).unwrap();
+                if !confirm.is_written() {
+                    assert!(matches!(
+                        confirm.run_batch(),
+                        Err(FlatError::ConfirmCancelled)
+                    ));
+                }
+                assert!(matches!(
+                    store.finish_confirm(confirm),
+                    Err(FlatError::ConfirmCancelled)
+                ));
+            }
+            _ => {
+                drop(confirm);
+                model.confirm(height, pivot);
+                store.confirm(height, pivot).unwrap();
+            }
+        }
+        check(store, model, keys);
+        return;
+    }
+    check(store, model, keys);
+    model.confirm(height, pivot);
+    let after = store.finish_confirm(confirm).unwrap();
+    match rng.gen_range(0..3) {
+        0 => after.run().unwrap(),
+        1 => {
+            if let Some(snapshot) = after.into_snapshot() {
+                snapshot.run().unwrap();
+            }
+        }
+        _ => drop(after),
+    }
+}
+
 /// Random commits, forks, checkouts, confirmations, collections and
 /// truncations; the store is reopened now and then.
 fn run<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>>(
@@ -293,6 +413,17 @@ fn run<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>
                 let root = model.pending_root_height();
                 let height = rng.gen_range(root..=model.nodes[&pivot].height);
                 done[0] += (height > root) as usize;
+                if rng.gen_bool(0.5) {
+                    confirm_in_parts(
+                        &mut rng,
+                        &mut store,
+                        &mut model,
+                        keys,
+                        (height, pivot),
+                        (&historical_db, &pending_db),
+                    );
+                    continue;
+                }
                 model.confirm(height, pivot);
                 if rng.gen_bool(0.5) {
                     store.confirm(height, pivot).unwrap();
@@ -427,43 +558,212 @@ fn chain(store: &mut MemStore, n: u8) -> Vec<CommitID> {
     ids
 }
 
-/// A stop between the two commits of a confirmation: when the store is opened
-/// again, the confirmation is undone, every pending commit is there, and it
-/// can be confirmed again.
+/// A stop in a confirmation after some of its history is written (one batch,
+/// some, all, or all and the root changed in memory): when the store is
+/// opened again, the confirmation is finished. A stop while it is finished
+/// there is finished at the next opening.
 #[test]
-fn test_a_stop_in_a_confirmation_is_undone() {
+fn test_a_stop_in_a_confirmation_is_finished_when_opened() {
+    use CrashPoint::*;
     for confirmations_before in 0..12 {
-        let (h, p) = (
-            Arc::new(WrappedInMemoryDb::empty()),
-            Arc::new(WrappedInMemoryDb::empty()),
-        );
-        let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
-        let ids = chain(&mut store, 40);
-        for i in 0..confirmations_before {
-            store.confirm(i + 1, ids[39]).unwrap();
-        }
-        let root = confirmations_before as usize;
-        store.crash_at = Some(CrashPoint::ConfirmAfterPendingCommit);
-        assert!(store.confirm(root as u64 + 5, ids[39]).is_err());
-        drop(store);
+        for point in [
+            ConfirmAfterBatch(1),
+            ConfirmAfterBatch(3),
+            ConfirmAfterBatch(5),
+            ConfirmBeforePendingCommit,
+        ] {
+            for stop_again in [None, Some(ConfirmAfterBatch(1)), Some(ConfirmBeforePendingCommit)] {
+                let (h, p) = (
+                    Arc::new(WrappedInMemoryDb::empty()),
+                    Arc::new(WrappedInMemoryDb::empty()),
+                );
+                let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
+                let ids = chain(&mut store, 40);
+                for i in 0..confirmations_before {
+                    store.confirm(i + 1, ids[39]).unwrap();
+                }
+                let root = confirmations_before as usize;
+                store.checkout_current(ids[30]).unwrap();
+                store.crash_at = Some(point);
+                // One commit (two changes) a batch: five batches.
+                let mut confirm = store
+                    .prepare_confirm(root as u64 + 5, ids[39])
+                    .unwrap()
+                    .unwrap()
+                    .with_limits(ConfirmLimits { changes: 1 });
+                match confirm.run() {
+                    Err(_) => {}
+                    Ok(()) => assert!(store.finish_confirm(confirm).is_err()),
+                }
+                drop(store);
 
-        let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
-        assert_eq!(store.height_of_pending_root(), root as u64);
-        for (i, id) in ids.iter().enumerate().skip(root) {
-            assert_eq!(store.get(id, &key(0)).unwrap(), value(i as u8));
+                // The batches left when the store is opened: written in one.
+                let left = matches!(point, ConfirmAfterBatch(n) if n < 5);
+                if let Some(again) = stop_again {
+                    CRASH_ON_OPEN.set(Some(again));
+                    let stops = again == ConfirmBeforePendingCommit || left;
+                    assert_eq!(MemStore::new(h.clone(), p.clone()).is_err(), stops);
+                    CRASH_ON_OPEN.set(None);
+                }
+                let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
+                assert_eq!(store.height_of_pending_root(), root as u64 + 5);
+                assert_eq!(
+                    store.historical_tip().unwrap(),
+                    Some((ids[root + 4], root as u64 + 4))
+                );
+                for (i, id) in ids.iter().enumerate().skip(root) {
+                    assert_eq!(store.get(id, &key(0)).unwrap(), value(i as u8));
+                    assert_eq!(store.get(id, &key(i as u8)).unwrap(), value(i as u8));
+                }
+                store.confirm(root as u64 + 9, ids[39]).unwrap();
+                drop(store);
+                let store = MemStore::new(h, p).unwrap();
+                assert_eq!(store.height_of_pending_root(), root as u64 + 9);
+                for (i, id) in ids.iter().enumerate().skip(root) {
+                    assert_eq!(store.get(id, &key(0)).unwrap(), value(i as u8));
+                    assert_eq!(store.get(id, &key(i as u8)).unwrap(), value(i as u8));
+                }
+            }
         }
-        store.confirm(root as u64 + 5, ids[39]).unwrap();
-        drop(store);
-        let store = MemStore::new(h, p).unwrap();
-        assert_eq!(store.height_of_pending_root(), root as u64 + 5);
-        assert_eq!(
-            store.historical_tip().unwrap(),
-            Some((ids[root + 4], root as u64 + 4))
-        );
-        for (i, id) in ids.iter().enumerate().skip(root) {
+    }
+}
+
+/// While the history of a confirmation is written, ahead of the pending root:
+/// the reads do not change, the historical tip is the parent of the pending
+/// root, the floor does not rise above it, and an import is refused. A
+/// confirmation dropped there is gone on with by the next one, which must
+/// reach what was written.
+#[test]
+fn test_reads_and_writes_while_the_history_is_ahead() {
+    let (h, p) = (
+        Arc::new(WrappedInMemoryDb::empty()),
+        Arc::new(WrappedInMemoryDb::empty()),
+    );
+    let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
+    let ids = chain(&mut store, 30);
+    store.confirm(5, ids[29]).unwrap();
+    // A fork off the path, dropped by the confirmation.
+    let fork = CommitID::repeat_byte(0xf0);
+    store.commit(Some(ids[7]), fork, [(key(0), None)]).unwrap();
+    store.checkout_current(ids[20]).unwrap();
+
+    let mut confirm = store
+        .prepare_confirm(15, ids[29])
+        .unwrap()
+        .unwrap()
+        .with_limits(ConfirmLimits { changes: 1 });
+    assert!(confirm.run_batch().unwrap());
+    assert!(confirm.run_batch().unwrap());
+    let check_reads = |store: &MemStore| {
+        let floor = store.history_floor().unwrap() as usize;
+        for (i, id) in ids.iter().enumerate().skip(floor) {
             assert_eq!(store.get(id, &key(0)).unwrap(), value(i as u8));
             assert_eq!(store.get(id, &key(i as u8)).unwrap(), value(i as u8));
         }
+    };
+    check_reads(&store);
+    assert_eq!(store.get(&fork, &key(0)).unwrap(), None);
+    assert_eq!(store.get(&fork, &key(6)).unwrap(), value(6));
+    assert_eq!(store.historical_tip().unwrap(), Some((ids[4], 4)));
+    assert!(matches!(
+        store.prepare_confirm(20, ids[29]),
+        Err(FlatError::ConfirmInProgress)
+    ));
+    assert!(matches!(
+        store.begin_import(CommitID::repeat_byte(1), 100),
+        Err(FlatError::ConfirmInProgress)
+    ));
+    assert_eq!(store.gc_history(100).unwrap(), 4);
+
+    // Dropped: the reads do not change; an import is still refused.
+    drop(confirm);
+    check_reads(&store);
+    assert!(matches!(
+        store.begin_import(CommitID::repeat_byte(1), 100),
+        Err(FlatError::ConfirmInProgress)
+    ));
+    // The next confirmation must reach what was written (heights 5 and 6).
+    assert!(matches!(
+        store.prepare_confirm(6, ids[29]),
+        Err(FlatError::ConfirmBelowHistory {
+            height: 6,
+            written_to: 6
+        })
+    ));
+    let commit = CommitID::repeat_byte(0xf1);
+    store.commit(Some(ids[29]), commit, [(key(1), None)]).unwrap();
+    let mut confirm = store.prepare_confirm(10, ids[29]).unwrap().unwrap();
+    confirm.run().unwrap();
+    store.finish_confirm(confirm).unwrap().run().unwrap();
+    assert_eq!(store.historical_tip().unwrap(), Some((ids[9], 9)));
+    assert!(store.get(&fork, &key(0)).is_err());
+    check_reads(&store);
+    assert_eq!(store.get(&commit, &key(1)).unwrap(), None);
+    drop(store);
+    let store = MemStore::new(h, p).unwrap();
+    check_reads(&store);
+    assert_eq!(store.get(&commit, &key(1)).unwrap(), None);
+}
+
+/// Confirmations on a thread of their own, the store behind a lock taken only
+/// to prepare and to finish them, while another thread commits and reads.
+#[test]
+fn test_confirmations_alongside_commits() {
+    use parking_lot::RwLock;
+    let store = Arc::new(RwLock::new(
+        MemStore::new(
+            Arc::new(WrappedInMemoryDb::empty()),
+            Arc::new(WrappedInMemoryDb::empty()),
+        )
+        .unwrap(),
+    ));
+    let n: u64 = 3000;
+    let id = |i: u64| CommitID::from_low_u64_be(i + 1);
+    let val = |i: u64| -> Option<Box<[u8]>> { Some(Box::from(&i.to_be_bytes()[..])) };
+    let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let confirmer = {
+        let (store, committed) = (store.clone(), committed.clone());
+        std::thread::spawn(move || {
+            let mut confirmed = 0;
+            while confirmed + 100 < n {
+                let tip = committed.load(std::sync::atomic::Ordering::Acquire);
+                if tip < confirmed + 100 {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let height = tip - 50;
+                let confirm = store.read().prepare_confirm(height, id(tip - 1)).unwrap();
+                let Some(mut confirm) = confirm else { continue };
+                confirm = confirm.with_limits(ConfirmLimits { changes: 50 });
+                confirm.run().unwrap();
+                let after = store.write().finish_confirm(confirm).unwrap();
+                after.run().unwrap();
+                confirmed = height;
+            }
+        })
+    };
+    for i in 0..n {
+        let parent = i.checked_sub(1).map(id);
+        let changes = [(key(0), val(i)), (Box::from(&i.to_be_bytes()[..]), val(i))];
+        store.write().commit(parent, id(i), changes).unwrap();
+        store.read().checkout_current(id(i)).unwrap();
+        committed.store(i + 1, std::sync::atomic::Ordering::Release);
+        let store = store.read();
+        assert_eq!(store.get(&id(i), &key(0)).unwrap(), val(i));
+        for j in [i / 2, i.saturating_sub(10), i] {
+            assert_eq!(
+                store.get(&id(i), &j.to_be_bytes()).unwrap(),
+                val(j),
+                "{i} {j}"
+            );
+        }
+    }
+    confirmer.join().unwrap();
+    let store = store.read();
+    assert!(store.height_of_pending_root() + 200 >= n);
+    for i in store.height_of_pending_root().saturating_sub(100)..n {
+        assert_eq!(store.get(&id(i), &key(0)).unwrap(), val(i));
+        assert_eq!(store.get(&id(n - 1), &i.to_be_bytes()).unwrap(), val(i));
     }
 }
 

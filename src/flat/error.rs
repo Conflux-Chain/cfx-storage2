@@ -29,6 +29,23 @@ pub enum FlatError {
     /// of an iteration: iterate again.
     #[error("the history was rewritten during the iteration")]
     HistoryRewritten,
+    /// Another confirmation of the store is alive (prepared and not dropped),
+    /// or, for an import, the history of a confirmation is written but not
+    /// finished.
+    #[error("a confirmation is in progress")]
+    ConfirmInProgress,
+    /// A truncation or an import rewrote the history since the confirmation
+    /// was prepared, or it was prepared by another store: it ends, prepare
+    /// again.
+    #[error("the confirmation was cancelled by a rewrite of the history")]
+    ConfirmCancelled,
+    /// The confirmation was finished before its history was all written.
+    #[error("the history of the confirmation is not all written")]
+    ConfirmNotWritten,
+    /// The confirmation does not reach the history written by an earlier one
+    /// that was not finished: confirm at least up to it.
+    #[error("the confirmation to height {height} is below the history written up to {written_to}")]
+    ConfirmBelowHistory { height: u64, written_to: u64 },
 }
 
 pub type Result<T> = ::std::result::Result<T, FlatError>;
