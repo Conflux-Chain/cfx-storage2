@@ -41,3 +41,44 @@ pub use middlewares::{
     BitmapValidationError, BootstrapError, PendingError, PushError, RecoveryError,
     SnapshotReadError,
 };
+
+/// The tests allocate with jemalloc, as the node does (the `test-jemalloc`
+/// feature).
+#[cfg(all(test, feature = "test-jemalloc"))]
+mod test_allocator {
+    use std::alloc::{GlobalAlloc, Layout};
+
+    /// The alignment `malloc` guarantees on x86_64.
+    const MIN_ALIGN: usize = 16;
+
+    struct Jemalloc;
+
+    unsafe impl GlobalAlloc for Jemalloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
+                tikv_jemalloc_sys::malloc(layout.size()) as *mut u8
+            } else {
+                tikv_jemalloc_sys::aligned_alloc(layout.align(), layout.size()) as *mut u8
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            tikv_jemalloc_sys::free(ptr as *mut _)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if layout.align() <= MIN_ALIGN && layout.align() <= new_size {
+                return tikv_jemalloc_sys::realloc(ptr as *mut _, new_size) as *mut u8;
+            }
+            let new = self.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
+            if !new.is_null() {
+                std::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+            new
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Jemalloc = Jemalloc;
+}

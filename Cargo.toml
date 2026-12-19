@@ -15,6 +15,9 @@ kvdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "
 
 parking_lot = "0.12"
 
+# The allocator of the node, for the benchmarks (the `test-jemalloc` feature).
+tikv-jemalloc-sys = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
+
 tinyvec = { version = "1.8", optional = true }
 
 # LVMT only (the `lvmt` feature)
@@ -82,6 +85,10 @@ fuzzing = ["dep:rand_chacha", "dep:once_cell", "dep:env_logger"]
 # Process-wide pauses in snapshot preparations and chunk loads, for the host's
 # integration tests (see `lvmt::export_reader::pauses`). Off by default.
 test-hooks = ["lvmt"]
+
+# The tests (and the benchmarks among them) allocate with jemalloc, as the
+# node does, instead of the system allocator. Off by default.
+test-jemalloc = ["dep:tikv-jemalloc-sys"]
 
 [profile.dev.package."*"]
 opt-level = 1
