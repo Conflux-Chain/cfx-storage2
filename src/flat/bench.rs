@@ -768,6 +768,8 @@ struct ConfirmStats {
     run_max: Duration,
     finish: Duration,
     finish_max: Duration,
+    /// Split: finishing, the write lock held (its wait not included).
+    finish_held_max: Duration,
     after: Duration,
 }
 
@@ -782,6 +784,7 @@ impl ConfirmStats {
         self.run_max = self.run_max.max(o.run_max);
         self.finish += o.finish;
         self.finish_max = self.finish_max.max(o.finish_max);
+        self.finish_held_max = self.finish_held_max.max(o.finish_held_max);
         self.after += o.after;
     }
 }
@@ -833,7 +836,11 @@ fn confirm_split(store: &Shared, height: u64, pivot: CommitID, stats: &mut Confi
     confirm.run().unwrap();
     timed(&mut stats.run, &mut stats.run_max, start);
     let start = Instant::now();
-    let after = store.write().finish_confirm(confirm).unwrap();
+    let mut guard = store.write();
+    let held = Instant::now();
+    let after = guard.finish_confirm(confirm).unwrap();
+    drop(guard);
+    stats.finish_held_max = stats.finish_held_max.max(held.elapsed());
     timed(&mut stats.finish, &mut stats.finish_max, start);
     let start = Instant::now();
     after.run().unwrap();
@@ -856,8 +863,9 @@ fn confirm_split(store: &Shared, height: u64, pivot: CommitID, stats: &mut Confi
 /// store; 1, by a thread of its own, holding the lock; 2, by a thread of its
 /// own in three parts, holding the lock only to prepare (shared) and to
 /// finish (exclusive). The execution takes the lock shared to read, exclusive
-/// to commit: the waits for it are timed. Prints a line every
-/// `FLAT_REPORT_EVERY` epochs (1000).
+/// to commit: the waits for it are timed. With `FLAT_EPOCH_SLEEP_US` above 0,
+/// each epoch also sleeps that long without the lock, as the execution of its
+/// transactions would. Prints a line every `FLAT_REPORT_EVERY` epochs (1000).
 #[test]
 #[ignore]
 fn bench_confirm() {
@@ -871,12 +879,14 @@ fn bench_confirm() {
     let confirm_every = env("FLAT_CONFIRM_EVERY", 50);
     let interval = env("FLAT_INTERVAL", 100);
     let mode = env("FLAT_CONFIRM_MODE", 2);
+    let sleep = Duration::from_micros(env("FLAT_EPOCH_SLEEP_US", 0));
     let report_every = env("FLAT_REPORT_EVERY", 1_000);
     let dir = bench_dir("confirm");
     println!(
         "keys={keys} fill_epochs={fill_epochs} steady_epochs={steady_epochs} reads={reads} \
          writes={writes} hot={hot} lag={lag} confirm_every={confirm_every} interval={interval} \
-         mode={mode}"
+         mode={mode} epoch_sleep_us={}",
+        sleep.as_micros()
     );
     let store: Shared = Arc::new(parking_lot::RwLock::new(open(&dir)));
     let stats = Arc::new(Mutex::new(ConfirmStats::default()));
@@ -914,6 +924,9 @@ fn bench_confirm() {
     for epoch in 0..fill_epochs + steady_epochs {
         let parent = epoch.checked_sub(1).map(commit_id);
         let fill = epoch < fill_epochs;
+        if !sleep.is_zero() {
+            thread::sleep(sleep);
+        }
         if let Some(parent) = parent {
             let start = Instant::now();
             let s = store.read();
@@ -977,7 +990,8 @@ fn bench_confirm() {
                  commit_wait_ms={:.1} commit_wait_max_ms={:.2} commit_waits_over_1ms={} \
                  confirms={} locked_ms={:.0} locked_max_ms={:.1} prepare_ms={:.1} \
                  prepare_max_ms={:.2} run_ms={:.0} run_max_ms={:.0} finish_ms={:.1} \
-                 finish_max_ms={:.2} after_ms={:.0} root={} rss_mib={rss} hwm_mib={hwm}",
+                 finish_max_ms={:.2} finish_held_max_ms={:.2} after_ms={:.0} root={} \
+                 rss_mib={rss} hwm_mib={hwm}",
                 if fill { "fill" } else { "steady" },
                 epoch + 1,
                 window.0.elapsed().as_secs_f64(),
@@ -999,6 +1013,7 @@ fn bench_confirm() {
                 ms(s.run_max),
                 ms(s.finish),
                 ms(s.finish_max),
+                ms(s.finish_held_max),
                 ms(s.after),
                 store.read().height_of_pending_root(),
             );
