@@ -721,3 +721,315 @@ fn rows(store: &Store) -> String {
         .count();
     format!("index_rows={index} change_rows={changes} log_rows={log}")
 }
+
+/// Process CPU time (user + system) so far, in seconds.
+fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The fields after the command name, which is in parentheses.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map_or("", |(_, rest)| rest)
+        .split_whitespace()
+        .collect();
+    let ticks = |i: usize| fields.get(i).and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0);
+    // utime and stime are fields 14 and 15 of the line, 12 and 13 here.
+    (ticks(11) + ticks(12)) / 100.0
+}
+
+/// Lock waits of the execution: their total, longest and count over 1 ms.
+#[derive(Default, Clone, Copy)]
+struct Waits {
+    total: Duration,
+    max: Duration,
+    over_1ms: u64,
+}
+
+impl Waits {
+    fn add(&mut self, d: Duration) {
+        self.total += d;
+        self.max = self.max.max(d);
+        self.over_1ms += (d > Duration::from_millis(1)) as u64;
+    }
+}
+
+/// What the confirmations did.
+#[derive(Default, Clone, Copy)]
+struct ConfirmStats {
+    confirms: u64,
+    /// Inline or with the lock held: the whole confirmation.
+    locked: Duration,
+    locked_max: Duration,
+    /// Split: preparing (read lock, its wait included), writing the history
+    /// (no lock), finishing (write lock, its wait included), what is left
+    /// (no lock).
+    prepare: Duration,
+    prepare_max: Duration,
+    run: Duration,
+    run_max: Duration,
+    finish: Duration,
+    finish_max: Duration,
+    after: Duration,
+}
+
+impl ConfirmStats {
+    fn merge(&mut self, o: &Self) {
+        self.confirms += o.confirms;
+        self.locked += o.locked;
+        self.locked_max = self.locked_max.max(o.locked_max);
+        self.prepare += o.prepare;
+        self.prepare_max = self.prepare_max.max(o.prepare_max);
+        self.run += o.run;
+        self.run_max = self.run_max.max(o.run_max);
+        self.finish += o.finish;
+        self.finish_max = self.finish_max.max(o.finish_max);
+        self.after += o.after;
+    }
+}
+
+type Shared = Arc<parking_lot::RwLock<Store>>;
+
+/// One confirmation to `height` on `pivot`, as `mode` says; see
+/// [`bench_confirm`].
+fn confirm_once(store: &Shared, mode: u64, height: u64, pivot: CommitID, stats: &mut ConfirmStats) {
+    stats.confirms += 1;
+    if mode == 2 {
+        return confirm_split(store, height, pivot, stats);
+    }
+    let start = Instant::now();
+    let snapshot = store
+        .write()
+        .confirm_deferring_snapshot(height, pivot)
+        .unwrap();
+    let elapsed = start.elapsed();
+    stats.locked += elapsed;
+    stats.locked_max = stats.locked_max.max(elapsed);
+    let start = Instant::now();
+    if let Some(snapshot) = snapshot {
+        snapshot.run().unwrap();
+    }
+    let cleanup = store.read().pending_cleanup().unwrap();
+    if let Some(cleanup) = cleanup {
+        cleanup.run().unwrap();
+    }
+    stats.after += start.elapsed();
+}
+
+fn confirm_split(store: &Shared, height: u64, pivot: CommitID, stats: &mut ConfirmStats) {
+    let limits = super::ConfirmLimits {
+        changes: env("FLAT_CONFIRM_BATCH", super::ConfirmLimits::default().changes as u64)
+            as usize,
+    };
+    let timed = |total: &mut Duration, max: &mut Duration, start: Instant| {
+        let elapsed = start.elapsed();
+        *total += elapsed;
+        *max = (*max).max(elapsed);
+    };
+    let start = Instant::now();
+    let confirm = store.read().prepare_confirm(height, pivot).unwrap();
+    timed(&mut stats.prepare, &mut stats.prepare_max, start);
+    let Some(confirm) = confirm else { return };
+    let mut confirm = confirm.with_limits(limits);
+    let start = Instant::now();
+    confirm.run().unwrap();
+    timed(&mut stats.run, &mut stats.run_max, start);
+    let start = Instant::now();
+    let after = store.write().finish_confirm(confirm).unwrap();
+    timed(&mut stats.finish, &mut stats.finish_max, start);
+    let start = Instant::now();
+    after.run().unwrap();
+    let cleanup = store.read().pending_cleanup().unwrap();
+    if let Some(cleanup) = cleanup {
+        cleanup.run().unwrap();
+    }
+    stats.after += start.elapsed();
+}
+
+/// The load of the host's layout bench: `FLAT_KEYS` keys (5M) written in
+/// `FLAT_FILL_EPOCHS` epochs (2000), then `FLAT_STEADY_EPOCHS` epochs (8000)
+/// each reading `FLAT_READS` keys (460) at its parent, the checkout, and
+/// writing `FLAT_WRITES` keys (336), half of them among `FLAT_HOT_KEYS` keys
+/// (10000). Every `FLAT_CONFIRM_EVERY` epochs (50) the commit `FLAT_LAG`
+/// (100) epochs old may be confirmed: it is, if the pending root moves by
+/// `FLAT_INTERVAL` (100) epochs at least.
+///
+/// `FLAT_CONFIRM_MODE`: 0, by the execution, holding the lock around the
+/// store; 1, by a thread of its own, holding the lock; 2, by a thread of its
+/// own in three parts, holding the lock only to prepare (shared) and to
+/// finish (exclusive). The execution takes the lock shared to read, exclusive
+/// to commit: the waits for it are timed. Prints a line every
+/// `FLAT_REPORT_EVERY` epochs (1000).
+#[test]
+#[ignore]
+fn bench_confirm() {
+    let keys = env("FLAT_KEYS", 5_000_000);
+    let fill_epochs = env("FLAT_FILL_EPOCHS", 2_000);
+    let steady_epochs = env("FLAT_STEADY_EPOCHS", 8_000);
+    let reads = env("FLAT_READS", 460);
+    let writes = env("FLAT_WRITES", 336);
+    let hot = env("FLAT_HOT_KEYS", 10_000);
+    let lag = env("FLAT_LAG", 100);
+    let confirm_every = env("FLAT_CONFIRM_EVERY", 50);
+    let interval = env("FLAT_INTERVAL", 100);
+    let mode = env("FLAT_CONFIRM_MODE", 2);
+    let report_every = env("FLAT_REPORT_EVERY", 1_000);
+    let dir = bench_dir("confirm");
+    println!(
+        "keys={keys} fill_epochs={fill_epochs} steady_epochs={steady_epochs} reads={reads} \
+         writes={writes} hot={hot} lag={lag} confirm_every={confirm_every} interval={interval} \
+         mode={mode}"
+    );
+    let store: Shared = Arc::new(parking_lot::RwLock::new(open(&dir)));
+    let stats = Arc::new(Mutex::new(ConfirmStats::default()));
+    // The latest confirmation asked for, and whether the epochs are over.
+    let asked = Arc::new((Mutex::new((None::<(u64, CommitID)>, false)), parking_lot::Condvar::new()));
+    let confirmer = (mode > 0).then(|| {
+        let (store, stats, asked) = (store.clone(), stats.clone(), asked.clone());
+        thread::spawn(move || loop {
+            let (target, done) = {
+                let (lock, cvar) = &*asked;
+                let mut asked = lock.lock();
+                while asked.0.is_none() && !asked.1 {
+                    cvar.wait(&mut asked);
+                }
+                (asked.0.take(), asked.1)
+            };
+            if let Some((height, pivot)) = target {
+                let mut s = ConfirmStats::default();
+                confirm_once(&store, mode, height, pivot, &mut s);
+                stats.lock().merge(&s);
+            } else if done {
+                return;
+            }
+        })
+    });
+
+    let mut rng = StdRng::seed_from_u64(0);
+    let mut written = 0u64;
+    let (mut read_wait, mut commit_wait) = (Waits::default(), Waits::default());
+    let (mut read_time, mut commit_time) = (Duration::ZERO, Duration::ZERO);
+    let mut last_asked = 0;
+    let per_fill_epoch = keys.div_ceil(fill_epochs.max(1));
+    let (wall, cpu) = (Instant::now(), cpu_seconds());
+    let mut window = (Instant::now(), cpu_seconds());
+    for epoch in 0..fill_epochs + steady_epochs {
+        let parent = epoch.checked_sub(1).map(commit_id);
+        let fill = epoch < fill_epochs;
+        if let Some(parent) = parent {
+            let start = Instant::now();
+            let s = store.read();
+            read_wait.add(start.elapsed());
+            let start = Instant::now();
+            s.checkout_current(parent).unwrap();
+            if !fill && written > 0 {
+                let reader = s.as_reader().unwrap();
+                for _ in 0..reads {
+                    let k = key(rng.gen_range(0..written));
+                    std::hint::black_box(reader.get(&parent, &k).unwrap());
+                }
+            }
+            read_time += start.elapsed();
+        }
+        let changes: Vec<_> = if fill {
+            let end = (written + per_fill_epoch).min(keys);
+            let changes = (written..end).map(|i| (key(i), value(&mut rng))).collect();
+            written = end;
+            changes
+        } else {
+            (0..writes)
+                .map(|i| {
+                    let k = if i % 2 == 0 {
+                        rng.gen_range(0..hot.min(written))
+                    } else {
+                        rng.gen_range(0..written)
+                    };
+                    (key(k), value(&mut rng))
+                })
+                .collect()
+        };
+        let start = Instant::now();
+        let mut s = store.write();
+        commit_wait.add(start.elapsed());
+        let start = Instant::now();
+        s.commit(parent, commit_id(epoch), changes).unwrap();
+        drop(s);
+        commit_time += start.elapsed();
+
+        if epoch % confirm_every == 0 && epoch >= lag && epoch - lag >= last_asked + interval {
+            last_asked = epoch - lag;
+            let target = (epoch - lag, commit_id(epoch));
+            if mode == 0 {
+                let mut s = ConfirmStats::default();
+                confirm_once(&store, mode, target.0, target.1, &mut s);
+                stats.lock().merge(&s);
+            } else {
+                let (lock, cvar) = &*asked;
+                lock.lock().0 = Some(target);
+                cvar.notify_one();
+            }
+        }
+        if (epoch + 1) % report_every == 0 {
+            let s = *stats.lock();
+            let (rss, hwm) = memory_mib();
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            println!(
+                "{} epoch={} wall_s={:.1} cpu_s={:.1} read_ms={:.0} commit_ms={:.0} \
+                 read_wait_ms={:.1} read_wait_max_ms={:.2} read_waits_over_1ms={} \
+                 commit_wait_ms={:.1} commit_wait_max_ms={:.2} commit_waits_over_1ms={} \
+                 confirms={} locked_ms={:.0} locked_max_ms={:.1} prepare_ms={:.1} \
+                 prepare_max_ms={:.2} run_ms={:.0} run_max_ms={:.0} finish_ms={:.1} \
+                 finish_max_ms={:.2} after_ms={:.0} root={} rss_mib={rss} hwm_mib={hwm}",
+                if fill { "fill" } else { "steady" },
+                epoch + 1,
+                window.0.elapsed().as_secs_f64(),
+                cpu_seconds() - window.1,
+                ms(read_time),
+                ms(commit_time),
+                ms(read_wait.total),
+                ms(read_wait.max),
+                read_wait.over_1ms,
+                ms(commit_wait.total),
+                ms(commit_wait.max),
+                commit_wait.over_1ms,
+                s.confirms,
+                ms(s.locked),
+                ms(s.locked_max),
+                ms(s.prepare),
+                ms(s.prepare_max),
+                ms(s.run),
+                ms(s.run_max),
+                ms(s.finish),
+                ms(s.finish_max),
+                ms(s.after),
+                store.read().height_of_pending_root(),
+            );
+            window = (Instant::now(), cpu_seconds());
+            read_wait = Waits::default();
+            commit_wait = Waits::default();
+            read_time = Duration::ZERO;
+            commit_time = Duration::ZERO;
+            *stats.lock() = ConfirmStats::default();
+        }
+    }
+    let epochs_s = wall.elapsed().as_secs_f64();
+    {
+        let (lock, cvar) = &*asked;
+        lock.lock().1 = true;
+        cvar.notify_one();
+    }
+    if let Some(confirmer) = confirmer {
+        confirmer.join().unwrap();
+    }
+    let (rss, hwm) = memory_mib();
+    println!(
+        "end epochs_s={epochs_s:.1} total_s={:.1} cpu_s={:.1} root={} rss_mib={rss} \
+         hwm_mib={hwm} disk_mib={}",
+        wall.elapsed().as_secs_f64(),
+        cpu_seconds() - cpu,
+        store.read().height_of_pending_root(),
+        disk_mib(&dir),
+    );
+    drop(store);
+    if env("FLAT_KEEP", 0) == 0 {
+        clear_dir(dir.to_str().unwrap());
+    }
+}
