@@ -76,9 +76,9 @@ pub struct ConfirmLimits {
 }
 
 impl Default for ConfirmLimits {
-    /// 262144 changes.
+    /// 4194304 changes.
     fn default() -> Self {
-        Self { changes: 1 << 18 }
+        Self { changes: 1 << 22 }
     }
 }
 
