@@ -22,7 +22,7 @@ pub mod primitives {
 
     /// The records deleted by one batch of [`gc_until_height`] at most when none is
     /// given.
-    pub const DEFAULT_RECORDS_PER_BATCH: usize = 1 << 16;
+    pub const DEFAULT_RECORDS_PER_BATCH: usize = 1 << 15;
 
     /// Background GC: deletes the snapshots, with their WALs, that recovery no longer
     /// needs once the pending root is above `durable_height`.

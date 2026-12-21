@@ -637,7 +637,7 @@ pub struct PendingCleanupLimits {
 }
 
 impl Default for PendingCleanupLimits {
-    /// 65536 records.
+    /// 32768 records.
     fn default() -> Self {
         Self {
             records: PENDING_CLEANUP_RECORDS_PER_BATCH,

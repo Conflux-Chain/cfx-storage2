@@ -206,18 +206,21 @@ fn allocated() -> u64 {
 /// (`FLAT_CLEANUP_STEP`), on a store under `FLAT_CLEANUP_DIR`:
 ///
 /// - `build`: a chain of `FLAT_CLEANUP_EPOCHS` (500) commits of
-///   `FLAT_CLEANUP_CHANGES` (10000) changes each, of 32-byte keys and values,
+///   `FLAT_CLEANUP_CHANGES` (10000) changes each, of `FLAT_CLEANUP_KEY_BYTES`
+///   (32) byte keys and 32-byte values,
 ///   each confirming the one `FLAT_CLEANUP_LAG` (10) below it; no pending
 ///   cleanup. Then copies the
 ///   store to `<dir>-copy`.
 /// - `run`: opens the store (`FLAT_CLEANUP_COPY`: the copy), runs one pending
-///   cleanup in batches of `FLAT_CLEANUP_RECORDS` records (65536; 0: one
+///   cleanup in batches of `FLAT_CLEANUP_RECORDS` records (32768; 0: one
 ///   batch), and prints the growth of the resident memory of the process
 ///   during it: its peak (VmHWM, reset before the cleanup), and the block
 ///   cache and memtables of the pending db, and the other bytes allocated
-///   (with the `test-jemalloc` feature), sampled every millisecond. With
-///   `FLAT_CLEANUP_PENDING_MIB`, the block cache and the write buffers of the
-///   pending db take half of it each (see [`FlatStorage::open_paths_with_memory`]).
+///   (with the `test-jemalloc` feature), sampled every millisecond, and the
+///   peak of the bytes allocated from Rust (RocksDB's are not). With
+///   `FLAT_CLEANUP_PENDING_CACHE_MIB` and `FLAT_CLEANUP_PENDING_WRITE_BUFFER_MIB`,
+///   the pending db has this block cache and these write buffers (see
+///   [`FlatStorage::open_paths_with_memory`]).
 /// - `compare`: checks that the pending dbs of the store and its copy hold the
 ///   same records.
 #[test]
@@ -230,6 +233,8 @@ fn bench_pending_cleanup_memory() {
             let epochs = env_u64("FLAT_CLEANUP_EPOCHS", 500);
             let changes = env_u64("FLAT_CLEANUP_CHANGES", 10_000);
             let lag = env_u64("FLAT_CLEANUP_LAG", 10);
+            let key_bytes = env_u64("FLAT_CLEANUP_KEY_BYTES", 32) as usize;
+            assert!(key_bytes >= 16, "FLAT_CLEANUP_KEY_BYTES");
             let mut store = create(Path::new(&dir));
             let mut rng = StdRng::seed_from_u64(0);
             for epoch in 0..epochs {
@@ -237,7 +242,9 @@ fn bench_pending_cleanup_memory() {
                 let batch: Vec<_> = (0..changes)
                     .map(|i| {
                         let v: Box<[u8]> = Box::new(rng.gen::<[u8; 32]>());
-                        (key(epoch * changes + i), Some(v))
+                        let mut k = key(epoch * changes + i).into_vec();
+                        k.resize(key_bytes, 0xab);
+                        (k.into_boxed_slice(), Some(v))
                     })
                     .collect();
                 store.commit(parent, commit_id(epoch), batch).unwrap();
@@ -261,21 +268,26 @@ fn bench_pending_cleanup_memory() {
             } else {
                 dir
             };
-            let records = match env_u64("FLAT_CLEANUP_RECORDS", 65_536) {
+            let records = match env_u64("FLAT_CLEANUP_RECORDS", 32_768) {
                 0 => usize::MAX,
                 n => n as usize,
             };
-            let store = match env_u64("FLAT_CLEANUP_PENDING_MIB", 0) {
-                0 => open(Path::new(&dir)),
-                mib => {
+            let store = match (
+                env_u64("FLAT_CLEANUP_PENDING_CACHE_MIB", 0),
+                env_u64("FLAT_CLEANUP_PENDING_WRITE_BUFFER_MIB", 0),
+            ) {
+                (0, 0) => open(Path::new(&dir)),
+                (cache, write_buffers) => {
                     let (h, p) = paths(Path::new(&dir));
-                    let memory = |mib: usize| crate::backends::RocksDbMemory {
-                        block_cache_mib: mib / 2,
-                        write_buffer_mib: mib / 2,
-                    };
                     let memory = super::FlatMemory {
-                        historical: memory(1024),
-                        pending: memory(mib as usize),
+                        historical: crate::backends::RocksDbMemory {
+                            block_cache_mib: 512,
+                            write_buffer_mib: 512,
+                        },
+                        pending: crate::backends::RocksDbMemory {
+                            block_cache_mib: cache as usize,
+                            write_buffer_mib: write_buffers as usize,
+                        },
                     };
                     Store::open_paths_with_memory(h, p, Some(memory)).unwrap()
                 }
@@ -292,6 +304,11 @@ fn bench_pending_cleanup_memory() {
             };
             let ((rocksdb_before, other_before), rss_before) = (sample(), status_kib("VmRSS:"));
             std::fs::write("/proc/self/clear_refs", "5").unwrap();
+            #[cfg(feature = "test-jemalloc")]
+            let (rust_before, _) = {
+                crate::test_allocator::reset_rust_heap_peak();
+                crate::test_allocator::rust_heap()
+            };
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let sampler = {
                 let (done, sample) = (done.clone(), sample.clone());
@@ -311,6 +328,10 @@ fn bench_pending_cleanup_memory() {
                 .run()
                 .unwrap();
             let seconds = start.elapsed().as_secs_f64();
+            #[cfg(feature = "test-jemalloc")]
+            let rust_growth = (crate::test_allocator::rust_heap().1 - rust_before).max(0) as u64;
+            #[cfg(not(feature = "test-jemalloc"))]
+            let rust_growth = 0;
             let hwm = status_kib("VmHWM:") << 10;
             done.store(true, std::sync::atomic::Ordering::Release);
             let (rocksdb_max, other_max) = sampler.join().unwrap();
@@ -319,11 +340,12 @@ fn bench_pending_cleanup_memory() {
             println!(
                 "records_per_batch={records} seconds={seconds:.2} pending_records_before={before:?} \
                  after={after:?} peak_rss_growth_mib={:.1} \
-                 rocksdb_cache_and_memtables_mib={:.1}->{:.1} other_allocated_growth_mib={:.1}",
+                 rocksdb_cache_and_memtables_mib={:.1}->{:.1} other_allocated_growth_mib={:.1} rust_heap_growth_mib={:.1}",
                 mib(hwm.saturating_sub(rss_before << 10)),
                 mib(rocksdb_before),
                 mib(rocksdb_max),
                 mib(other_max.saturating_sub(other_before)),
+                mib(rust_growth),
             );
         }
         Some("compare") => {

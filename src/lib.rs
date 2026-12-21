@@ -45,30 +45,61 @@ pub use middlewares::{
 /// The tests allocate with jemalloc, as the node does (the `test-jemalloc`
 /// feature).
 #[cfg(all(test, feature = "test-jemalloc"))]
-mod test_allocator {
-    use std::alloc::{GlobalAlloc, Layout};
+pub(crate) mod test_allocator {
+    use std::{
+        alloc::{GlobalAlloc, Layout},
+        sync::atomic::{AtomicIsize, Ordering},
+    };
 
     /// The alignment `malloc` guarantees on x86_64.
     const MIN_ALIGN: usize = 16;
+
+    static CURRENT: AtomicIsize = AtomicIsize::new(0);
+    static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+    fn counted(delta: isize) {
+        let current = CURRENT.fetch_add(delta, Ordering::Relaxed) + delta;
+        PEAK.fetch_max(current, Ordering::Relaxed);
+    }
+
+    /// The bytes allocated from Rust now, and the most since the last reset:
+    /// RocksDB's allocations, from C++, are not counted.
+    pub fn rust_heap() -> (isize, isize) {
+        (CURRENT.load(Ordering::Relaxed), PEAK.load(Ordering::Relaxed))
+    }
+
+    /// Restarts the peak of [`rust_heap`] from the bytes allocated now.
+    pub fn reset_rust_heap_peak() {
+        PEAK.store(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
 
     struct Jemalloc;
 
     unsafe impl GlobalAlloc for Jemalloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
+            let ptr = if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
                 tikv_jemalloc_sys::malloc(layout.size()) as *mut u8
             } else {
                 tikv_jemalloc_sys::aligned_alloc(layout.align(), layout.size()) as *mut u8
+            };
+            if !ptr.is_null() {
+                counted(layout.size() as isize);
             }
+            ptr
         }
 
-        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            counted(-(layout.size() as isize));
             tikv_jemalloc_sys::free(ptr as *mut _)
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             if layout.align() <= MIN_ALIGN && layout.align() <= new_size {
-                return tikv_jemalloc_sys::realloc(ptr as *mut _, new_size) as *mut u8;
+                let new = tikv_jemalloc_sys::realloc(ptr as *mut _, new_size) as *mut u8;
+                if !new.is_null() {
+                    counted(new_size as isize - layout.size() as isize);
+                }
+                return new;
             }
             let new = self.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
             if !new.is_null() {
