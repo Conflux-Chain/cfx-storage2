@@ -21,7 +21,12 @@ pub use bootstrap::primitives::{
     initialize_empty_schema as primitives_initialize_empty_schema,
     verify_schema_is_empty as primitives_verify_schema_is_empty,
 };
-pub use cleanup::primitives::gc_until_height as primitives_gc_until_height;
+#[cfg(test)]
+pub use cleanup::primitives::test_hooks as pending_cleanup_test_hooks;
+pub use cleanup::primitives::{
+    gc_until_height as primitives_gc_until_height,
+    DEFAULT_RECORDS_PER_BATCH as PENDING_CLEANUP_RECORDS_PER_BATCH,
+};
 pub use recovery::primitives::{
     recover_schema as primitives_recover_schema,
     verify_no_newer_records as primitives_verify_no_newer_records,

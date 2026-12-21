@@ -32,11 +32,11 @@ pub use history_scan::scan_history;
 pub use manager_impl::SnapshotView;
 use nonempty::NonEmpty;
 #[cfg(test)]
-pub use pending_part::snapshot_heights;
+pub use pending_part::{pending_cleanup_test_hooks, snapshot_heights};
 pub use pending_part::TreeWithTracker;
 pub use pending_part::{
     pending_schema::{PendingKeyValueConfig, RecoverMap},
-    primitives_clear_pending_schema, primitives_gc_until_height,
+    primitives_clear_pending_schema, primitives_gc_until_height, PENDING_CLEANUP_RECORDS_PER_BATCH,
     primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, BootstrapError,
     CurrentPrune, DeferredSnapshot, Garbage, PendingError, RecoveryError, RootChanged,

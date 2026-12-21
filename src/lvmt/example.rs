@@ -22,6 +22,7 @@ use crate::{
         primitives_verify_no_newer_records, primitives_verify_schema_is_empty, CommitID,
         DeferredSnapshot, KeyValueStoreBulks, PendingKeyValueConfig, TreeWithTracker,
         VersionedStore, VersionedStoreCache, VersionedStoreReader,
+        PENDING_CLEANUP_RECORDS_PER_BATCH,
     },
     StorageError,
 };
@@ -330,7 +331,10 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     }
 
     #[cfg(fuzzing)]
-    pub fn from_empty_pending_for_fuzzing(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+    pub fn from_empty_pending_for_fuzzing(
+        historical_db: Arc<D>,
+        pending_db: Arc<P>,
+    ) -> Result<Self> {
         Self::from_empty_pending(historical_db, pending_db)
     }
 
@@ -519,35 +523,33 @@ pub struct PendingCleanup<P: DatabaseTrait<PendingTableName>> {
 
 impl<P: DatabaseTrait<PendingTableName>> PendingCleanup<P> {
     /// Deletes the pending part's snapshots older than the latest one at or below
-    /// the durable height, with their WAL records, in one atomic commit to the
-    /// pending db.
+    /// the durable height, with their WAL records, schema by schema, each in
+    /// batches of at most `PENDING_CLEANUP_RECORDS_PER_BATCH` records; a stop
+    /// between two batches leaves the rest to the next cleanup.
     ///
     /// Running several cleanups at once is safe: their deletions are idempotent,
     /// and the recorded progress only moves forward.
     pub fn run(self) -> Result<()> {
-        // All three schemas share one write schema, committed atomically.
-        let write_schema = P::write_schema();
         let kept = [
             primitives_gc_until_height::<PendingKeyValueConfig<FlatKeyValue, CommitID>, _>(
                 &self.pending_db,
-                &write_schema,
                 self.durable_height,
                 self.from_height,
+                PENDING_CLEANUP_RECORDS_PER_BATCH,
             )?,
             primitives_gc_until_height::<PendingKeyValueConfig<AmtNodes, CommitID>, _>(
                 &self.pending_db,
-                &write_schema,
                 self.durable_height,
                 self.from_height,
+                PENDING_CLEANUP_RECORDS_PER_BATCH,
             )?,
             primitives_gc_until_height::<PendingKeyValueConfig<SlotAllocations, CommitID>, _>(
                 &self.pending_db,
-                &write_schema,
                 self.durable_height,
                 self.from_height,
+                PENDING_CLEANUP_RECORDS_PER_BATCH,
             )?,
         ];
-        self.pending_db.commit(write_schema)?;
 
         // The next cleanup starts from the kept snapshot, so that it is deleted once
         // a newer one is at or below the durable height. The three schemas see the

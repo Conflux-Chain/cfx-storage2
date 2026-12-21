@@ -37,7 +37,7 @@ use crate::{
         primitives_verify_no_newer_records, primitives_verify_schema_is_empty,
         readable_range_containing, truncate_history_from, truncate_ids_from, CommitID,
         DeferredSnapshot, PendingKeyValueConfig, RecoveryError, TreeWithTracker, VersionedStore,
-        VersionedStoreCache, VersionedStoreReader,
+        VersionedStoreCache, VersionedStoreReader, PENDING_CLEANUP_RECORDS_PER_BATCH,
     },
     traits::KeyValueStoreRead,
 };
@@ -592,6 +592,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             from_height,
             durable_height,
             last_gc_height: self.last_gc_height.clone(),
+            limits: PendingCleanupLimits::default(),
         }))
     }
 }
@@ -626,6 +627,24 @@ impl<P: DatabaseTrait<FlatPendingTable>> PendingSnapshot<P> {
     }
 }
 
+/// How much a batch of [`PendingCleanup::run`] deletes at most: `records`
+/// records of the pending db (at least one). The batch is built in memory,
+/// then committed: its memory grows with `records`, not with the records the
+/// cleanup deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCleanupLimits {
+    pub records: usize,
+}
+
+impl Default for PendingCleanupLimits {
+    /// 65536 records.
+    fn default() -> Self {
+        Self {
+            records: PENDING_CLEANUP_RECORDS_PER_BATCH,
+        }
+    }
+}
+
 /// A cleanup of the pending db, detached from the store, see
 /// [`FlatStorage::pending_cleanup`].
 pub struct PendingCleanup<P: DatabaseTrait<FlatPendingTable>> {
@@ -633,20 +652,27 @@ pub struct PendingCleanup<P: DatabaseTrait<FlatPendingTable>> {
     from_height: u64,
     durable_height: u64,
     last_gc_height: Arc<AtomicU64>,
+    limits: PendingCleanupLimits,
 }
 
 impl<P: DatabaseTrait<FlatPendingTable>> PendingCleanup<P> {
+    /// The same cleanup with batches of these limits.
+    pub fn with_limits(mut self, limits: PendingCleanupLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Deletes the pending snapshots older than the latest one at or below the
-    /// durable height, with their log. Several may run at once.
+    /// durable height, with their log, in batches (see
+    /// [`PendingCleanupLimits`]); a stop between two batches leaves the rest
+    /// to the next cleanup. Several may run at once.
     pub fn run(self) -> Result<()> {
-        let write_schema = P::write_schema();
         let kept = primitives_gc_until_height::<PendingSchema, _>(
             &self.pending_db,
-            &write_schema,
             self.durable_height,
             self.from_height,
+            self.limits.records,
         )?;
-        self.pending_db.commit(write_schema)?;
         if let Some(kept) = kept {
             self.last_gc_height.fetch_max(kept, Ordering::AcqRel);
         }

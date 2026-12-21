@@ -10,13 +10,13 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use super::{
     gc::ReclaimLimits,
     storage::{CrashPoint, CRASH_ON_OPEN},
-    CommitID, ConfirmLimits, FlatError,
-    FlatHistoricalTable, FlatPendingTable, FlatStorage,
+    CommitID, ConfirmLimits, FlatError, FlatHistoricalTable, FlatPendingTable, FlatStorage,
+    PendingCleanupLimits,
 };
 use crate::{
     backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, WrappedInMemoryDb},
     errors::StorageError,
-    middlewares::{clear_dir, clear_dir_then_create},
+    middlewares::{clear_dir, clear_dir_then_create, pending_cleanup_test_hooks},
 };
 
 type State = BTreeMap<Box<[u8]>, Box<[u8]>>;
@@ -436,7 +436,26 @@ fn run<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>
                 }
                 if rng.gen_bool(0.3) {
                     if let Some(cleanup) = store.pending_cleanup().unwrap() {
-                        cleanup.run().unwrap();
+                        // In small batches, and stopped after some of them,
+                        // leaving the rest to the next cleanup.
+                        let cleanup = cleanup.with_limits(PendingCleanupLimits {
+                            records: rng.gen_range(1..=20),
+                        });
+                        if rng.gen_bool(0.5) {
+                            pending_cleanup_test_hooks::stop_after_batches(Some(
+                                rng.gen_range(1..=3),
+                            ));
+                            let result = cleanup.run();
+                            pending_cleanup_test_hooks::stop_after_batches(None);
+                            match result {
+                                Ok(()) => {}
+                                Err(FlatError::Storage(StorageError::InvalidConfig(why)))
+                                    if why == pending_cleanup_test_hooks::STOPPED => {}
+                                Err(e) => panic!("{e:?}"),
+                            }
+                        } else {
+                            cleanup.run().unwrap();
+                        }
                     }
                 }
             }

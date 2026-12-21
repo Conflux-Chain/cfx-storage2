@@ -402,6 +402,18 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
         })
     }
 
+    /// Every record of column `col`, in order. Test-only.
+    #[cfg(test)]
+    pub fn records(&self, col: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.inner
+            .iter(col)
+            .map(|item| {
+                let (key, value) = item.unwrap();
+                (key.to_vec(), value)
+            })
+            .collect()
+    }
+
     /// The memory RocksDB takes for the database now, pinned blocks and
     /// memtables included.
     pub fn memory_usage(&self) -> RocksDbMemoryUsage {

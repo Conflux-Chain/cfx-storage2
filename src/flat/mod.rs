@@ -26,6 +26,8 @@ mod import_tests;
 mod iter_tests;
 #[cfg(test)]
 mod memory_tests;
+#[cfg(test)]
+mod pending_cleanup_tests;
 mod storage;
 mod tables;
 #[cfg(test)]
@@ -37,7 +39,9 @@ pub use error::{FlatError, Result};
 pub use gc::{HistoryReclaim, ReclaimBatch, ReclaimLimits};
 pub use history::{Batch, FlatHistory, HistoryPin, PrefixIter};
 pub use import::FlatImport;
-pub use storage::{FlatMemory, FlatReader, FlatStorage, PendingCleanup, PendingSnapshot};
+pub use storage::{
+    FlatMemory, FlatReader, FlatStorage, PendingCleanup, PendingCleanupLimits, PendingSnapshot,
+};
 pub use tables::{FlatHistoricalTable, FlatPendingTable};
 
 pub use crate::{
