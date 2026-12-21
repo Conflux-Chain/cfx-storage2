@@ -26,7 +26,10 @@ use super::{
     FlatError, Result,
 };
 use crate::{
-    backends::{impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, TableRead, WriteSchemaTrait},
+    backends::{
+        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, RocksDbMemory, TableRead,
+        WriteSchemaTrait,
+    },
     errors::StorageError,
     middlewares::{
         height_to_history_number, historical_tip, primitives_clear_pending_schema,
@@ -109,12 +112,37 @@ enum ClearPending {
     Reopen,
 }
 
+/// The memory RocksDB may take for each database of the store, see
+/// [`FlatStorage::open_paths_with_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatMemory {
+    pub historical: RocksDbMemory,
+    pub pending: RocksDbMemory,
+}
+
 impl FlatStorage<WrappedRocksDb<FlatHistoricalTable>, WrappedRocksDb<FlatPendingTable>> {
     /// Opens the store in two RocksDB databases at these paths (created if
     /// missing), see [`Self::new`].
     pub fn open_paths(
         historical_db_path: impl AsRef<Path>,
         pending_db_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::open_paths_with_memory(historical_db_path, pending_db_path, None)
+    }
+
+    /// [`Self::open_paths`]; with `memory`, the block cache and the write
+    /// buffers of each database are those of `memory`, in place of those
+    /// RocksDB derives from the memory budgets of the tables (see
+    /// [`crate::backends::TableNameTrait::column_memory_budget_mib`]). See
+    /// [`WrappedRocksDb::open_with_memory`] for
+    /// how far RocksDB keeps to them: a batch goes to a memtable whole, so the
+    /// write buffers stay within `memory` only with batches much smaller than
+    /// those of a table (see [`super::ConfirmLimits`],
+    /// [`super::ReclaimLimits`] and the chunks of an import).
+    pub fn open_paths_with_memory(
+        historical_db_path: impl AsRef<Path>,
+        pending_db_path: impl AsRef<Path>,
+        memory: Option<FlatMemory>,
     ) -> Result<Self> {
         let (historical_db_path, pending_db_path) =
             (historical_db_path.as_ref(), pending_db_path.as_ref());
@@ -126,8 +154,10 @@ impl FlatStorage<WrappedRocksDb<FlatHistoricalTable>, WrappedRocksDb<FlatPending
             )
             .into());
         }
-        let historical_db = WrappedRocksDb::open(historical_db_path)?;
-        let pending_db = WrappedRocksDb::open(pending_db_path)?;
+        let historical_db =
+            WrappedRocksDb::open_with_memory(historical_db_path, memory.map(|m| m.historical))?;
+        let pending_db =
+            WrappedRocksDb::open_with_memory(pending_db_path, memory.map(|m| m.pending))?;
         Self::new(Arc::new(historical_db), Arc::new(pending_db))
     }
 }

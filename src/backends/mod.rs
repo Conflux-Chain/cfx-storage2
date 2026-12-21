@@ -7,7 +7,7 @@ mod write_schema;
 use std::sync::Arc;
 
 pub use impls::in_memory_db::WrappedInMemoryDb;
-pub use impls::kvdb_rocksdb::CacheMetrics;
+pub use impls::kvdb_rocksdb::{CacheMetrics, RocksDbMemory, RocksDbMemoryUsage};
 pub use table::{
     SeekKey, TableItem, TableIter, TableKey, TableRead, TableReader, TableSchema, TableValue,
 };

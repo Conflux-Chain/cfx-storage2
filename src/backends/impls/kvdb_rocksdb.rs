@@ -41,21 +41,83 @@ pub struct CacheMetrics {
 /// Opens a database whose columns share 8 GiB of memory budget.
 pub fn open_database<P: AsRef<Path>>(num_cols: u32, path: P) -> Result<kvdb_rocksdb::Database> {
     let budget = 8 * 1024 / num_cols as usize;
-    open_database_with_budgets(num_cols, |_| budget, None, path)
+    open_database_with_budgets(num_cols, |_| budget, None, None, path)
+}
+
+/// The memory RocksDB may take for a database: its block cache and the write
+/// buffers (memtables) of its columns. See [`WrappedRocksDb::open_with_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RocksDbMemory {
+    /// The capacity of the block cache the columns share, in MiB; 0 disables
+    /// the cache.
+    pub block_cache_mib: usize,
+    /// The write buffers of all columns, in MiB.
+    pub write_buffer_mib: usize,
+}
+
+/// The memory RocksDB takes for a database, see [`WrappedRocksDb::memory_usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RocksDbMemoryUsage {
+    /// The blocks in the block cache.
+    pub block_cache_bytes: u64,
+    /// The memtables of all columns: written, waiting for a flush, or flushed
+    /// but held by an iterator.
+    pub memtable_bytes: u64,
+}
+
+/// The write buffers a column holds at most with a [`RocksDbMemory`]: one
+/// written, one being flushed and one more, so that writes go on during a
+/// flush. A write waits while the column holds them all.
+const WRITE_BUFFERS_PER_COLUMN: i32 = 3;
+
+/// The size of a write buffer of a column whose buffers have `share` bytes in
+/// all: a quarter of it. A memtable is switched once it holds about its size,
+/// past it by at most 0.6 arena blocks (an eighth of the size at most), and
+/// by the batch whose write took it there: three memtables stay within
+/// `share` with batches up to a quarter of the size, as
+/// 3 * (1.075 + 0.25) / 4 < 1.
+fn write_buffer_size(share: usize) -> usize {
+    /// RocksDB raises a smaller write buffer to this size.
+    const MIN_WRITE_BUFFER_SIZE: usize = 64 << 10;
+    (share / 4).max(MIN_WRITE_BUFFER_SIZE)
 }
 
 /// Opens a database with `num_cols` columns, column `i` with a memory budget
 /// of `budget_mib(i)` MiB, and a WAL of at most `max_wal_mib` MiB (see
 /// [`TableNameTrait::max_total_wal_size_mib`]).
+///
+/// RocksDB derives from the budgets the block cache (a third of their sum)
+/// and the write buffers of each column (a quarter of its budget each, six at
+/// most, flushed two by two). With `memory`, the block cache and the write
+/// buffers are those of `memory` instead: the write buffers shared between
+/// the columns in proportion to their budgets, see [`write_buffer_size`] and
+/// [`WRITE_BUFFERS_PER_COLUMN`]. The other settings derived from the budgets
+/// (the sizes of the levels) stay.
 fn open_database_with_budgets<P: AsRef<Path>>(
     num_cols: u32,
     budget_mib: impl Fn(u32) -> usize,
     max_wal_mib: Option<u64>,
+    memory: Option<RocksDbMemory>,
     path: P,
 ) -> Result<kvdb_rocksdb::Database> {
     let mut config = DatabaseConfig::with_columns(num_cols);
     config.memory_budget = (0..num_cols).map(|i| (i, budget_mib(i))).collect();
     config.max_total_wal_size = max_wal_mib.map(|mib| mib << 20);
+    if let Some(memory) = memory {
+        config.block_cache_size = Some(memory.block_cache_mib << 20);
+        let write_buffers = memory.write_buffer_mib << 20;
+        config.db_write_buffer_size = Some(write_buffers);
+        let total_budget: usize = config.memory_budget.values().sum();
+        for (&col, &budget) in &config.memory_budget {
+            let share = (write_buffers as u128 * budget as u128 / total_budget as u128) as usize;
+            let buffers = kvdb_rocksdb::WriteBufferConfig {
+                size: write_buffer_size(share),
+                max_number: WRITE_BUFFERS_PER_COLUMN,
+                min_number_to_merge: 1,
+            };
+            config.write_buffers.insert(col, buffers);
+        }
+    }
 
     let error = match kvdb_rocksdb::Database::open(&config, &path) {
         Ok(db) => return Ok(db),
@@ -302,11 +364,32 @@ pub struct WrappedRocksDb<TN: TableNameTrait> {
 }
 
 impl<TN: TableNameTrait> WrappedRocksDb<TN> {
+    /// Opens the database at `db_path`, created if missing, with the memory
+    /// budgets of [`TableNameTrait::column_memory_budget_mib`].
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
+        Self::open_with_memory(db_path, None)
+    }
+
+    /// Opens the database at `db_path`, created if missing; with `memory`, its
+    /// block cache and its write buffers are those of `memory`, see
+    /// [`open_database_with_budgets`].
+    ///
+    /// The memtables of the database then stay within `write_buffer_mib`
+    /// with batches up to a quarter of a write buffer of the table they write
+    /// (see [`write_buffer_size`]): a batch is written to a memtable whole.
+    /// A memtable flushed also stays in memory while an iterator opened before
+    /// the flush is alive. The block cache stays within
+    /// `block_cache_mib` unless the blocks pinned in it (by iterators, and the
+    /// index and filter blocks of level 0) take more.
+    pub fn open_with_memory<P: AsRef<Path>>(
+        db_path: P,
+        memory: Option<RocksDbMemory>,
+    ) -> Result<Self> {
         let db = open_database_with_budgets(
             TN::num_tables(),
             TN::column_memory_budget_mib,
             TN::max_total_wal_size_mib(),
+            memory,
             db_path,
         )?;
 
@@ -317,6 +400,30 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
             metrics: Mutex::new(HashMap::new()),
             epoch: Default::default(),
         })
+    }
+
+    /// The memory RocksDB takes for the database now, pinned blocks and
+    /// memtables included.
+    pub fn memory_usage(&self) -> RocksDbMemoryUsage {
+        // The default column, unused, has a block cache of its own.
+        let property = |col, name| {
+            self.inner
+                .property_int(col, name)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        };
+        let all_columns = |name| {
+            (0..self.inner.num_columns())
+                .map(|col| property(Some(col), name))
+                .sum::<u64>()
+                + property(None, name)
+        };
+        RocksDbMemoryUsage {
+            block_cache_bytes: property(Some(0), "rocksdb.block-cache-usage")
+                + property(None, "rocksdb.block-cache-usage"),
+            memtable_bytes: all_columns("rocksdb.size-all-mem-tables"),
+        }
     }
 
     pub fn print_cache_stats(&self) {
