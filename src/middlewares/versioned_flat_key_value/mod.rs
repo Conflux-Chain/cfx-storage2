@@ -93,6 +93,12 @@ impl<K: Clone> HistoryIndexKey<K> {
 pub type HistoryChangeKey<K> = ChangeKey<HistoryNumber, K>;
 
 impl<K: Clone> HistoryIndexKey<K> {
+    /// The key of the latest record of `key`. Test-only.
+    #[cfg(test)]
+    pub fn latest_of(key: K) -> Self {
+        Self(key, LATEST)
+    }
+
     pub fn is_latest(&self) -> bool {
         self.1 == LATEST
     }

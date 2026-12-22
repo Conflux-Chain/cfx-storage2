@@ -1048,3 +1048,299 @@ fn bench_confirm() {
         clear_dir(dir.to_str().unwrap());
     }
 }
+
+/// The CPU time of the calling thread: `(total, user, system)` in seconds.
+/// The total is in nanoseconds from the scheduler, user and system in clock
+/// ticks (10 ms), good only over many reads.
+fn thread_cpu() -> (f64, f64, f64) {
+    let total = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()))
+        .unwrap_or(0) as f64
+        / 1e9;
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap_or_default();
+    // The fields after the command name, which is in parentheses.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map_or("", |(_, rest)| rest)
+        .split_whitespace()
+        .collect();
+    let tick = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0) as f64 / 100.0;
+    // utime and stime are fields 14 and 15 of the line, 12 and 13 after the name.
+    (total, tick(11), tick(12))
+}
+
+/// The key of index `i` in the read benchmark: an account key (20 bytes)
+/// below `accounts`, a storage key (52 bytes) above, both looking random.
+fn host_key(i: u64, accounts: u64) -> Box<[u8]> {
+    let len = if i < accounts { 20 } else { 52 };
+    let mut out = vec![0u8; 56];
+    for (j, chunk) in out.chunks_mut(8).enumerate() {
+        chunk.copy_from_slice(&splitmix64(i.wrapping_mul(8).wrapping_add(j as u64)).to_be_bytes());
+    }
+    out.truncate(len);
+    out.into_boxed_slice()
+}
+
+/// The reads the host sends to the store, on its load: `FLAT_KEYS` keys
+/// (20M), the first `FLAT_ACCOUNTS` (4M) of 20 bytes, the others of 52,
+/// values of `FLAT_VALUE_LEN` bytes (32), written in `FLAT_FILL_EPOCHS`
+/// epochs (8000); then `FLAT_STEADY_EPOCHS` epochs (42000), each reading
+/// `FLAT_READS` keys (288: the 62.5% of 460 reads that reach the store)
+/// uniformly at its parent, the checkout, and writing `FLAT_WRITES` keys
+/// (336), `FLAT_HOT_WRITES` of them (half) among the first `FLAT_HOT` (10000)
+/// storage keys. Every `FLAT_CONFIRM_EVERY` epochs (1000), the commits more
+/// than `FLAT_LAG` (1000) epochs old are confirmed. The databases are opened
+/// with the host's memory: `FLAT_HIST_CACHE_MIB` / `FLAT_HIST_WB_MIB`
+/// (384 / 384) and `FLAT_PEND_CACHE_MIB` / `FLAT_PEND_WB_MIB` (64 / 192).
+///
+/// Every `FLAT_REPORT_EVERY` epochs (1000) prints the CPU time of the reads
+/// on the reading thread, per read, and its wall time; the steady totals at
+/// the end. The RocksDB LOG of the historical db stays in the directory with
+/// `FLAT_KEEP`.
+#[test]
+#[ignore]
+fn bench_reads() {
+    use super::FlatMemory;
+    use crate::backends::impls::kvdb_rocksdb::RocksDbMemory;
+
+    let keys = env("FLAT_KEYS", 20_000_000);
+    let accounts = env("FLAT_ACCOUNTS", 4_000_000);
+    let value_len = env("FLAT_VALUE_LEN", 32) as usize;
+    let fill_epochs = env("FLAT_FILL_EPOCHS", 8_000);
+    let steady_epochs = env("FLAT_STEADY_EPOCHS", 42_000);
+    let reads = env("FLAT_READS", 288);
+    let writes = env("FLAT_WRITES", 336);
+    let hot_writes = env("FLAT_HOT_WRITES", writes / 2);
+    let hot = env("FLAT_HOT", 10_000);
+    let lag = env("FLAT_LAG", 1_000);
+    let confirm_every = env("FLAT_CONFIRM_EVERY", 1_000);
+    let report_every = env("FLAT_REPORT_EVERY", 1_000);
+    let memory = FlatMemory {
+        historical: RocksDbMemory {
+            block_cache_mib: env("FLAT_HIST_CACHE_MIB", 384) as usize,
+            write_buffer_mib: env("FLAT_HIST_WB_MIB", 384) as usize,
+        },
+        pending: RocksDbMemory {
+            block_cache_mib: env("FLAT_PEND_CACHE_MIB", 64) as usize,
+            write_buffer_mib: env("FLAT_PEND_WB_MIB", 192) as usize,
+        },
+    };
+    let dir = bench_dir("reads");
+    println!(
+        "keys={keys} accounts={accounts} value_len={value_len} fill_epochs={fill_epochs} \
+         steady_epochs={steady_epochs} reads={reads} writes={writes} hot_writes={hot_writes} \
+         hot={hot} lag={lag} confirm_every={confirm_every} memory={memory:?}"
+    );
+    let (h, p) = (dir.join("historical"), dir.join("pending"));
+    clear_dir_then_create(h.to_str().unwrap());
+    clear_dir_then_create(p.to_str().unwrap());
+    let mut store = Store::open_paths_with_memory(&h, &p, Some(memory)).unwrap();
+    let mut rng = StdRng::seed_from_u64(0);
+    let value = |rng: &mut StdRng| -> Option<Box<[u8]>> {
+        Some((0..value_len).map(|_| rng.gen::<u8>()).collect())
+    };
+    let per_fill_epoch = keys.div_ceil(fill_epochs.max(1));
+    let mut written = 0u64;
+    // (reads, cpu, user, sys, wall) in the window and in the steady phase.
+    let mut window = (0u64, 0f64, 0f64, 0f64, 0f64);
+    let mut steady = window;
+    let (mut commit_wall, mut confirm_wall) = (0f64, 0f64);
+    let start_all = Instant::now();
+    for epoch in 0..fill_epochs + steady_epochs {
+        let parent = epoch.checked_sub(1).map(commit_id);
+        let fill = epoch < fill_epochs;
+        if let Some(parent) = parent {
+            store.checkout_current(parent).unwrap();
+            if !fill {
+                let picks: Vec<_> = (0..reads)
+                    .map(|_| host_key(rng.gen_range(0..keys), accounts))
+                    .collect();
+                let (c0, u0, s0) = thread_cpu();
+                let start = Instant::now();
+                for k in &picks {
+                    std::hint::black_box(store.get(&parent, k).unwrap());
+                }
+                let wall = start.elapsed().as_secs_f64();
+                let (c1, u1, s1) = thread_cpu();
+                for w in [&mut window, &mut steady] {
+                    w.0 += reads;
+                    w.1 += c1 - c0;
+                    w.2 += u1 - u0;
+                    w.3 += s1 - s0;
+                    w.4 += wall;
+                }
+            }
+        }
+        let changes: Vec<_> = if fill {
+            let end = (written + per_fill_epoch).min(keys);
+            let changes = (written..end)
+                .map(|i| (host_key(i, accounts), value(&mut rng)))
+                .collect();
+            written = end;
+            changes
+        } else {
+            (0..writes)
+                .map(|j| {
+                    let i = if j < hot_writes {
+                        accounts + rng.gen_range(0..hot)
+                    } else {
+                        rng.gen_range(0..keys)
+                    };
+                    (host_key(i, accounts), value(&mut rng))
+                })
+                .collect()
+        };
+        let start = Instant::now();
+        store.commit(parent, commit_id(epoch), changes).unwrap();
+        if !fill {
+            commit_wall += start.elapsed().as_secs_f64();
+        }
+        if epoch % confirm_every == 0 && epoch >= lag {
+            let start = Instant::now();
+            let snapshot = store
+                .confirm_deferring_snapshot(epoch - lag, commit_id(epoch))
+                .unwrap();
+            if let Some(snapshot) = snapshot {
+                snapshot.run().unwrap();
+            }
+            if let Some(cleanup) = store.pending_cleanup().unwrap() {
+                cleanup.run().unwrap();
+            }
+            if !fill {
+                confirm_wall += start.elapsed().as_secs_f64();
+            }
+        }
+        if (epoch + 1) % report_every == 0 {
+            let phase = if fill { "fill" } else { "steady" };
+            let n = window.0.max(1) as f64;
+            let (rss, hwm) = memory_mib();
+            println!(
+                "{phase} epoch={} t_s={:.0} read_cpu_us={:.2} read_user_us={:.2} \
+                 read_sys_us={:.2} read_wall_us={:.2} rss_mib={rss} hwm_mib={hwm} disk_mib={}",
+                epoch + 1,
+                start_all.elapsed().as_secs_f64(),
+                window.1 / n * 1e6,
+                window.2 / n * 1e6,
+                window.3 / n * 1e6,
+                window.4 / n * 1e6,
+                disk_mib(&dir),
+            );
+            window = (0, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+    let n = steady.0.max(1) as f64;
+    println!(
+        "total reads={} read_cpu_s={:.1} read_user_s={:.1} read_sys_s={:.1} read_wall_s={:.1} \
+         read_cpu_us={:.2} commit_wall_s={:.1} confirm_wall_s={:.1}",
+        steady.0,
+        steady.1,
+        steady.2,
+        steady.3,
+        steady.4,
+        steady.1 / n * 1e6,
+        commit_wall,
+        confirm_wall,
+    );
+    drop(store);
+    if env("FLAT_KEEP", 0) == 0 {
+        clear_dir(dir.to_str().unwrap());
+    }
+}
+
+/// The CPU time of a read on each layer of the store, its blocks all in the
+/// block cache: `FLAT_KEYS` keys (2M, a fifth of them accounts) of
+/// `FLAT_VALUE_LEN` bytes (32), confirmed to history in 200 commits, one
+/// pending commit above. Reads `FLAT_READS` (2M) random keys per layer, twice:
+/// the store (a reader made per read), one reader, one reader at the
+/// historical tip, the index table, RocksDB.
+#[test]
+#[ignore]
+fn bench_read_layers() {
+    use super::FlatMemory;
+    use crate::{
+        backends::{impls::kvdb_rocksdb::RocksDbMemory, serde::Encode, DatabaseTrait, TableRead},
+        middlewares::{table_schema::HistoryIndicesTable, HistoryIndexKey},
+    };
+    let keys = env("FLAT_KEYS", 2_000_000);
+    let accounts = keys / 5;
+    let value_len = env("FLAT_VALUE_LEN", 32) as usize;
+    let reads = env("FLAT_READS", 2_000_000);
+    let memory = FlatMemory {
+        historical: RocksDbMemory {
+            block_cache_mib: env("FLAT_HIST_CACHE_MIB", 4096) as usize,
+            write_buffer_mib: 384,
+        },
+        pending: RocksDbMemory { block_cache_mib: 64, write_buffer_mib: 192 },
+    };
+    let dir = bench_dir("read_layers");
+    let (h, p) = (dir.join("historical"), dir.join("pending"));
+    clear_dir_then_create(h.to_str().unwrap());
+    clear_dir_then_create(p.to_str().unwrap());
+    let mut store = Store::open_paths_with_memory(&h, &p, Some(memory)).unwrap();
+    let mut rng = StdRng::seed_from_u64(0);
+    let epochs = 200u64;
+    let per = keys.div_ceil(epochs);
+    for epoch in 0..epochs {
+        let changes: Vec<_> = (epoch * per..((epoch + 1) * per).min(keys))
+            .map(|i| {
+                let v: Box<[u8]> = (0..value_len).map(|_| rng.gen::<u8>()).collect();
+                (host_key(i, accounts), Some(v))
+            })
+            .collect();
+        store
+            .commit(epoch.checked_sub(1).map(commit_id), commit_id(epoch), changes)
+            .unwrap();
+    }
+    store.commit(Some(commit_id(epochs - 1)), commit_id(epochs), vec![]).unwrap();
+    store.confirm(epochs - 1, commit_id(epochs)).unwrap();
+    let parent = commit_id(epochs);
+    let tip = commit_id(epochs - 1);
+    store.checkout_current(parent).unwrap();
+    let picks: Vec<_> = (0..reads)
+        .map(|_| host_key(rng.gen_range(0..keys), accounts))
+        .collect();
+    let index = store
+        .historical_db
+        .view::<HistoryIndicesTable<super::tables::FlatKeyValues>>()
+        .unwrap();
+    let encoded: Vec<Vec<u8>> = picks
+        .iter()
+        .map(|k| HistoryIndexKey::latest_of(k.clone()).encode().into_owned())
+        .collect();
+    let col = u32::from(FlatHistoricalTable::HistoryIndex);
+    for pass in 0..2 {
+        let mut layer = |name: &str, f: &mut dyn FnMut(usize)| {
+            let (c0, _, _) = thread_cpu();
+            for i in 0..picks.len() {
+                f(i);
+            }
+            let (c1, _, _) = thread_cpu();
+            println!("pass={pass} layer={name} cpu_us={:.3}", (c1 - c0) / picks.len() as f64 * 1e6);
+        };
+        layer("store_get", &mut |i| {
+            std::hint::black_box(store.get(&parent, &picks[i]).unwrap());
+        });
+        let reader = store.as_reader().unwrap();
+        layer("reader_get", &mut |i| {
+            std::hint::black_box(reader.get(&parent, &picks[i]).unwrap());
+        });
+        layer("reader_get_tip", &mut |i| {
+            std::hint::black_box(reader.get(&tip, &picks[i]).unwrap());
+        });
+        layer("index_get", &mut |i| {
+            std::hint::black_box(
+                index.get(&HistoryIndexKey::latest_of(picks[i].clone())).unwrap(),
+            );
+        });
+        layer("rocksdb_get", &mut |i| {
+            std::hint::black_box(store.historical_db.raw_get(col, &encoded[i]));
+        });
+        layer("encode_only", &mut |i| {
+            std::hint::black_box(HistoryIndexKey::latest_of(picks[i].clone()).encode());
+        });
+    }
+    drop(index);
+    drop(store);
+    clear_dir(dir.to_str().unwrap());
+}

@@ -414,6 +414,12 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
             .collect()
     }
 
+    /// The value of `key` in column `col`, read from RocksDB alone. Test-only.
+    #[cfg(test)]
+    pub fn raw_get(&self, col: u32, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.get(col, key).unwrap()
+    }
+
     /// The memory RocksDB takes for the database now, pinned blocks and
     /// memtables included.
     pub fn memory_usage(&self) -> RocksDbMemoryUsage {
