@@ -41,7 +41,7 @@ pub struct CacheMetrics {
 /// Opens a database whose columns share 8 GiB of memory budget.
 pub fn open_database<P: AsRef<Path>>(num_cols: u32, path: P) -> Result<kvdb_rocksdb::Database> {
     let budget = 8 * 1024 / num_cols as usize;
-    open_database_with_budgets(num_cols, |_| budget, None, None, path)
+    open_database_with_budgets(num_cols, |_| budget, |_| false, None, None, path)
 }
 
 /// The memory RocksDB may take for a database: its block cache and the write
@@ -82,6 +82,25 @@ fn write_buffer_size(share: usize) -> usize {
     (share / 4).max(MIN_WRITE_BUFFER_SIZE)
 }
 
+/// The size limit of the base level of a column whose write buffers are of
+/// `write_buffer_size` bytes: RocksDB's default (256 MiB), or the level 0
+/// that starts a compaction (two write buffers) if larger.
+///
+/// RocksDB derives it otherwise from the memory budget of the column (as
+/// much as the budget). With write buffers much smaller than the budget, a
+/// column smaller than that has no level between level 0 and the last, and
+/// each compaction of level 0 rewrites the whole column.
+fn base_level_size(write_buffer_size: usize) -> u64 {
+    const DEFAULT_BASE_LEVEL_SIZE: u64 = 256 << 20;
+    DEFAULT_BASE_LEVEL_SIZE.max(2 * write_buffer_size as u64)
+}
+
+/// The data blocks of a point-read column, in bytes (16 KiB for the others):
+/// a lookup that misses the block cache reads and searches one.
+const POINT_READ_BLOCK_SIZE: usize = 4 << 10;
+/// The part of a write buffer of a point-read column taken by its bloom filter.
+const POINT_READ_MEMTABLE_BLOOM_RATIO: f64 = 0.1;
+
 /// Opens a database with `num_cols` columns, column `i` with a memory budget
 /// of `budget_mib(i)` MiB, and a WAL of at most `max_wal_mib` MiB (see
 /// [`TableNameTrait::max_total_wal_size_mib`]).
@@ -91,11 +110,14 @@ fn write_buffer_size(share: usize) -> usize {
 /// most, flushed two by two). With `memory`, the block cache and the write
 /// buffers are those of `memory` instead: the write buffers shared between
 /// the columns in proportion to their budgets, see [`write_buffer_size`] and
-/// [`WRITE_BUFFERS_PER_COLUMN`]. The other settings derived from the budgets
-/// (the sizes of the levels) stay.
+/// [`WRITE_BUFFERS_PER_COLUMN`]; the size of the base level of each column
+/// then follows its write buffers (see [`base_level_size`]) in place of its
+/// budget. The columns for which `point_read` holds are stored for point
+/// lookups, see [`TableNameTrait::is_point_read_column`].
 fn open_database_with_budgets<P: AsRef<Path>>(
     num_cols: u32,
     budget_mib: impl Fn(u32) -> usize,
+    point_read: impl Fn(u32) -> bool,
     max_wal_mib: Option<u64>,
     memory: Option<RocksDbMemory>,
     path: P,
@@ -116,7 +138,15 @@ fn open_database_with_budgets<P: AsRef<Path>>(
                 min_number_to_merge: 1,
             };
             config.write_buffers.insert(col, buffers);
+            config.column_options.entry(col).or_default().max_bytes_for_level_base =
+                Some(base_level_size(buffers.size));
         }
+    }
+    for col in (0..num_cols).filter(|&col| point_read(col)) {
+        let options = config.column_options.entry(col).or_default();
+        options.block_size = Some(POINT_READ_BLOCK_SIZE);
+        options.disable_compression = true;
+        options.memtable_bloom_ratio = Some(POINT_READ_MEMTABLE_BLOOM_RATIO);
     }
 
     let error = match kvdb_rocksdb::Database::open(&config, &path) {
@@ -388,6 +418,7 @@ impl<TN: TableNameTrait> WrappedRocksDb<TN> {
         let db = open_database_with_budgets(
             TN::num_tables(),
             TN::column_memory_budget_mib,
+            TN::is_point_read_column,
             TN::max_total_wal_size_mib(),
             memory,
             db_path,

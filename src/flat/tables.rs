@@ -11,7 +11,7 @@ use crate::{
     backends::{CacheMetrics, GenericWriteOperation, TableNameTrait, TableSchema},
     middlewares::{
         self,
-        table_schema::{HistoryIndicesTable, VersionedKeyValueSchema},
+        table_schema::VersionedKeyValueSchema,
         ChangeKey, HistoricalTables, HistoryNumber,
     },
 };
@@ -92,7 +92,6 @@ impl TableSchema for OverwriteLogTable {
 pub type CommitIdTable = middlewares::CommitIDSchema<FlatHistoricalTable>;
 pub type HistoryNumberTable = middlewares::HistoryNumberSchema<FlatHistoricalTable>;
 pub type ReadableRangeTable = middlewares::ReadableRangeSchema<FlatHistoricalTable>;
-type HistoryIndexTable = HistoryIndicesTable<FlatKeyValues>;
 
 impl HistoricalTables for FlatHistoricalTable {
     const COMMIT_ID: Self = FlatHistoricalTable::CommitId;
@@ -112,7 +111,6 @@ const PENDING_COLUMN_MEMORY_BUDGET_MIB: usize = 1024;
 /// RocksDB keeps every WAL file written since, which then grows by the writes
 /// of all columns.
 const MAX_TOTAL_WAL_SIZE_MIB: u64 = 1024;
-const HISTORY_INDEX_CACHE_CAPACITY: usize = 120_000;
 /// The memory budget of the commit tables, the changes and the indices, in
 /// MiB each: 8 GiB shared between them.
 const MAIN_COLUMN_MEMORY_BUDGET_MIB: usize = 2048;
@@ -153,20 +151,25 @@ impl TableNameTrait for FlatHistoricalTable {
         Some(MAX_TOTAL_WAL_SIZE_MIB)
     }
 
+    /// The history indices: a read of a key's latest value is one lookup of
+    /// its latest record, and the keys read are spread over the whole table.
+    fn is_point_read_column(col_id: u32) -> bool {
+        FlatHistoricalTable::try_from(col_id) == Ok(FlatHistoricalTable::HistoryIndex)
+    }
+
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String {
         match FlatHistoricalTable::try_from(col_id) {
             Ok(FlatHistoricalTable::CommitId) => cache_len::<CommitIdTable>(cache_any),
-            Ok(FlatHistoricalTable::HistoryIndex) => cache_len::<HistoryIndexTable>(cache_any),
             _ => "N/A".to_string(),
         }
     }
 
-    /// The commit ids and the history indices are cached; a write invalidates
-    /// the entry of its key.
+    /// The commit ids are cached; a write invalidates the entry of its key.
+    /// The history indices are not: their reads are spread over all keys, and
+    /// the block cache of the db holds them.
     fn get_cache_capacity(col_id: u32) -> Option<usize> {
         match FlatHistoricalTable::try_from(col_id) {
             Ok(FlatHistoricalTable::CommitId) => Some(COMMIT_ID_CACHE_CAPACITY),
-            Ok(FlatHistoricalTable::HistoryIndex) => Some(HISTORY_INDEX_CACHE_CAPACITY),
             _ => None,
         }
     }

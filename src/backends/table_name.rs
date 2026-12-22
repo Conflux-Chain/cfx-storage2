@@ -36,6 +36,14 @@ pub trait TableNameTrait:
         None
     }
 
+    /// Whether column `col_id` is read by point lookups of keys spread over
+    /// the whole table: RocksDB then stores it in small uncompressed blocks
+    /// and keeps a bloom filter in each memtable, so that a lookup decodes
+    /// less of a block it misses and skips the memtables without the key.
+    fn is_point_read_column(_col_id: u32) -> bool {
+        false
+    }
+
     fn get_cache_size_for_col(cache_any: &dyn Any, col_id: u32) -> String;
 
     /// Returns the cache capacity for a given column, if it is cacheable.

@@ -10,8 +10,8 @@ auto_impl = "1.2"
 #kvdb-rocksdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "3fcd845", version = "0.19.0" }
 #kvdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "3fcd845" }
 
-kvdb-rocksdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "f6e7667490f148b1e530e012f7c8bf33301de061", version = "0.17.0-iter-nochecksum-partitionedindexfilter" }
-kvdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "f6e7667490f148b1e530e012f7c8bf33301de061" }
+kvdb-rocksdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "8e6b10e66a3910fa976380a8dd01906549969e3a", version = "0.17.0-iter-nochecksum-partitionedindexfilter" }
+kvdb = { git = "https://github.com/Conflux-Chain/parity-common-rocksdb", rev = "8e6b10e66a3910fa976380a8dd01906549969e3a" }
 
 parking_lot = "0.12"
 

@@ -1310,7 +1310,7 @@ fn bench_read_layers() {
         .collect();
     let col = u32::from(FlatHistoricalTable::HistoryIndex);
     for pass in 0..2 {
-        let mut layer = |name: &str, f: &mut dyn FnMut(usize)| {
+        let layer = |name: &str, f: &mut dyn FnMut(usize)| {
             let (c0, _, _) = thread_cpu();
             for i in 0..picks.len() {
                 f(i);
