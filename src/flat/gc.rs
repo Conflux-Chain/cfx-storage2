@@ -64,7 +64,7 @@ use crate::{
     middlewares::{
         confirm_maps_at_heights_to_history_noting, gc_key_below, height_to_history_number,
         table_schema::{HistoryChangeTable, HistoryIndicesTable},
-        ChangeKey, HistoryNumber, KeyValueStoreBulks,
+        ChangeKey, KeyValueStoreBulks,
     },
 };
 
@@ -118,21 +118,6 @@ pub(super) fn confirm_noting_overwrites<D: DatabaseTrait<FlatHistoricalTable>>(
     Ok(())
 }
 
-/// Removes the rows of the overwrite log from history number `first` up, in
-/// `write_schema`.
-pub(super) fn remove_log_from<D: DatabaseTrait<FlatHistoricalTable>>(
-    db: &Arc<D>,
-    first: HistoryNumber,
-    write_schema: &D::WriteSchema,
-) -> Result<()> {
-    let log = db.view::<OverwriteLogTable>()?;
-    for item in log.iter(&ChangeKey::new(first, Box::default()))? {
-        let (row, _) = item?;
-        write_schema.write::<OverwriteLogTable>((Cow::Owned(row.into_owned()), None));
-    }
-    Ok(())
-}
-
 /// The lowest readable height of the history in `db` (0 if nothing was ever
 /// collected).
 pub(super) fn history_floor<D: DatabaseTrait<FlatHistoricalTable>>(db: &Arc<D>) -> Result<u64> {
@@ -180,6 +165,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// what is left of the previous ones, if any (one not run to the end, or
     /// stopped by the process stopping).
     pub fn gc_history_deferring_reclaim(&mut self, floor: u64) -> Result<(u64, HistoryReclaim<D>)> {
+        self.check_not_resetting()?;
         if self.importing.is_some() {
             return Err(FlatError::ImportInProgress);
         }

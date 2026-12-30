@@ -52,6 +52,9 @@ pub(super) struct HistoryShared {
     pub writes: Mutex<ReclaimCursor>,
     /// Whether a confirmation ([`super::FlatConfirm`]) is alive.
     pub confirming: AtomicBool,
+    /// Whether the store is being reset to a height, or a reset failed midway
+    /// (see [`super::removal`]).
+    pub resetting: AtomicBool,
 }
 
 /// Where a reclamation goes on: the rows of the history below the floor it has
@@ -237,6 +240,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>> FlatHistory<D> {
     /// readable: it stays readable while the pin lives.
     pub fn pin(&self, commit: &CommitID) -> Result<HistoryPin> {
         let _batch = self.shared.lock.read();
+        self.shared.check_not_resetting()?;
         let number = readable_history_number(&self.db, commit)?;
         Ok(self.shared.pin(history_number_to_height(number)))
     }
@@ -257,6 +261,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>> FlatHistory<D> {
         limit: usize,
     ) -> Result<Batch> {
         let _batch = self.shared.lock.read();
+        self.shared.check_not_resetting()?;
         let number = readable_history_number(&self.db, commit)?;
         collect_batch(
             &self.db,

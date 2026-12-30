@@ -46,6 +46,10 @@ pub enum FlatError {
     /// that was not finished: confirm at least up to it.
     #[error("the confirmation to height {height} is below the history written up to {written_to}")]
     ConfirmBelowHistory { height: u64, written_to: u64 },
+    /// A truncation, or the end of an import, failed after it was decided but
+    /// before it was done: open the store again, which does the rest.
+    #[error("a truncation or an import failed midway: the store must be opened again")]
+    ResetNotFinished,
 }
 
 pub type Result<T> = ::std::result::Result<T, FlatError>;
@@ -93,6 +97,7 @@ impl PartialEq for FlatError {
             ) => h1 == h2 && t1 == t2,
             (ImportNotInProgress, ImportNotInProgress) => true,
             (HistoryRewritten, HistoryRewritten) => true,
+            (ResetNotFinished, ResetNotFinished) => true,
             _ => false,
         }
     }

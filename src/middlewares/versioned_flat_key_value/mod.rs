@@ -24,7 +24,7 @@ mod gc_tests;
 mod truncate_tests;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub use history_indices::{BitmapValidationError, PushError};
@@ -36,7 +36,8 @@ pub use pending_part::{pending_cleanup_test_hooks, snapshot_heights};
 pub use pending_part::TreeWithTracker;
 pub use pending_part::{
     pending_schema::{PendingKeyValueConfig, RecoverMap},
-    primitives_clear_pending_schema, primitives_gc_until_height, PENDING_CLEANUP_RECORDS_PER_BATCH,
+    primitives_clear_pending_in_batches, primitives_clear_pending_schema,
+    primitives_gc_until_height, PENDING_CLEANUP_RECORDS_PER_BATCH,
     primitives_initialize_empty_schema, primitives_recover_schema,
     primitives_verify_no_newer_records, primitives_verify_schema_is_empty, BootstrapError,
     CurrentPrune, DeferredSnapshot, Garbage, PendingError, RecoveryError, RootChanged,
@@ -58,7 +59,7 @@ use super::commit_id_schema::{
 };
 use super::ChangeKey;
 use super::{CommitIDSchema, HistoricalTables};
-use crate::backends::{DatabaseTrait, TableRead, TableReader, WriteSchemaTrait};
+use crate::backends::{serde::Encode, DatabaseTrait, TableRead, TableReader, WriteSchemaTrait};
 use crate::errors::Result;
 use crate::middlewares::commit_id_schema::{height_to_history_number, history_number_to_height};
 use crate::middlewares::{CommitID, HistoryNumber, KeyValueStoreBulks};
@@ -1164,13 +1165,11 @@ pub fn confirm_maps_at_heights_to_history_noting<
 }
 
 /// Removes from the history of `T` every change at history number `first` and
-/// above: their change rows, and those versions in the index chains of the keys
-/// they changed (a key first written at `first` or above loses its chain).
-/// `from` is a key encoding no greater than any key of the schema.
+/// above, in one batch: see [`truncate_history_batch`]. `from` is a key encoding
+/// no greater than any key of the schema.
 ///
-/// The keys to rewrite are found from the change rows, so `T` must never store
-/// a deletion (the change table keeps no row for one).
-/// Costs time linear in the changes removed and the index records rewritten.
+/// The batch is as large as the changes removed: use
+/// [`truncate_history_batch`] where they may be many.
 pub fn truncate_history_from<
     D: DatabaseTrait<T::HistoricalTableName>,
     T: VersionedKeyValueSchema,
@@ -1180,93 +1179,193 @@ pub fn truncate_history_from<
     from: T::Key,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<()> {
+    let unlimited = TruncateLimits {
+        rows: usize::MAX,
+        bytes: usize::MAX,
+    };
+    let next = truncate_history_batch::<D, T>(
+        &db,
+        first,
+        ChangeKey::new(first, from),
+        unlimited,
+        historical_write_schema,
+    )?;
+    debug_assert!(next.is_none());
+    Ok(())
+}
+
+/// How much [`truncate_history_batch`] does at most (one change row at least).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TruncateLimits {
+    /// Change rows removed.
+    pub rows: usize,
+    /// Bytes of the index records written again (they hold values): no other
+    /// key is looked at once they reach this.
+    pub bytes: usize,
+}
+
+/// A batch of the removal, from the history of `T`, of every change at history
+/// number `first` and above: their change rows, and those versions in the index
+/// chains of the keys they changed (a key first written at `first` or above
+/// loses its chain). Goes through the change rows from `from` up, within
+/// `limits`; returns where the next batch starts, `None` if this is the last.
+///
+/// The first change row of a key takes all its versions at `first` and above
+/// out of its index chain; its other rows, met later, may be left with no
+/// version in the index. So between two batches:
+/// - the versions below `first` are read as before, by their history number;
+/// - nothing may be written at `first` or above until the last batch is
+///   committed;
+/// - a removal stopped there is done again from `first`, or gone on with.
+///
+/// The keys to rewrite are found from the change rows, so `T` must never store
+/// a deletion (the change table keeps no row for one).
+/// All batches together cost time linear in the changes removed and the index
+/// records rewritten.
+pub fn truncate_history_batch<
+    D: DatabaseTrait<T::HistoricalTableName>,
+    T: VersionedKeyValueSchema,
+>(
+    db: &Arc<D>,
+    first: HistoryNumber,
+    from: HistoryChangeKey<T::Key>,
+    limits: TruncateLimits,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<Option<HistoryChangeKey<T::Key>>> {
+    debug_assert!(from.commit() >= first);
     let history_index_table = db.view::<HistoryIndicesTable<T>>()?;
-    let change_history_table = KeyValueStoreBulks::new(db.view::<HistoryChangeTable<T>>()?);
+    let change_rows = db.view::<HistoryChangeTable<T>>()?;
+    let change_history_table = KeyValueStoreBulks::new(change_rows.clone());
 
-    let rows = change_history_table.keys_from_commit(first, from)?;
-    let mut keys = BTreeMap::new();
-    for (history_number, key) in rows {
-        debug_assert!(history_number >= first);
-        change_history_table.commit(
-            history_number,
-            std::iter::once((key.clone(), None)),
-            historical_write_schema,
-        )?;
-        keys.insert(key, ());
+    // The keys whose chains are cut in this batch: `db` does not show it yet.
+    let mut cut = BTreeSet::new();
+    let (mut rows, mut bytes) = (0, 0);
+    for item in change_rows.iter(&from)? {
+        let row = item?.0.into_owned();
+        if rows > 0 && (rows >= limits.rows || bytes >= limits.bytes) {
+            return Ok(Some(row));
+        }
+        rows += 1;
+        if !cut.contains(row.key()) {
+            bytes += truncate_key_from::<D, T>(
+                &history_index_table,
+                &change_history_table,
+                row.key(),
+                first,
+                historical_write_schema,
+            )?;
+            cut.insert(row.key().clone());
+        }
+        historical_write_schema.write::<HistoryChangeTable<T>>((Cow::Owned(row), None));
     }
+    Ok(None)
+}
 
-    for key in keys.into_keys() {
-        // The records ending at `first` or above: the first one keeps its
-        // versions below `first` and becomes the latest record, the others go.
-        let mut records = vec![];
+/// Takes the versions of `key` at history number `first` and above out of its
+/// index chain, if it has any. Returns the bytes of the index records written.
+fn truncate_key_from<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKeyValueSchema>(
+    history_index_table: &TableReader<'_, HistoryIndicesTable<T>>,
+    change_history_table: &KeyValueStoreBulks<'_, HistoryChangeTable<T>>,
+    key: &T::Key,
+    first: HistoryNumber,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<usize> {
+    // The records ending at `first` or above: the first one keeps its
+    // versions below `first` and becomes the latest record, the others go.
+    // A record starts with the end of the one before, and holds a version after
+    // it: the latest record is the only one of them if it starts below `first`,
+    // or holds one version.
+    let latest_key = HistoryIndexKey(key.clone(), LATEST);
+    let Some(latest) = history_index_table.get(&latest_key)? else {
+        // The key was first written at `first` or above, and an earlier batch
+        // removed its chain.
+        return Ok(0);
+    };
+    let latest = latest.into_owned();
+    let HistoryIndices::Latest {
+        start_version_number: start,
+        range_encoding,
+        ..
+    } = &latest
+    else {
+        return Err(StorageError::CorruptedHistoryIndices(
+            "the latest index record of a key is a previous record".to_string(),
+        ));
+    };
+    if start + range_encoding.max_offset() < first {
+        // Cut by an earlier batch.
+        return Ok(0);
+    }
+    let mut records = vec![];
+    if *start < first || range_encoding.max_offset() == 0 {
+        records.push((LATEST, latest));
+    } else {
         for item in history_index_table.iter(&HistoryIndexKey(key.clone(), first))? {
             let (index_key, record) = item?;
             let HistoryIndexKey(record_key, end) = index_key.as_ref();
-            if *record_key != key {
+            if record_key != key {
                 break;
             }
             records.push((*end, record.into_owned()));
         }
-        let Some((end, record)) = records.first() else {
-            return Err(StorageError::CorruptedHistoryIndices(format!(
-                "a change at history number {first} or above without an index record"
-            )));
-        };
-        let versions = match first.checked_sub(1) {
-            Some(n) => record.collect_versions_le(n, *end)?,
-            None => vec![],
-        };
+    }
+    let (end, record) = records.first().expect("the latest record at least");
+    let versions = match first.checked_sub(1) {
+        Some(n) => record.collect_versions_le(n, *end)?,
+        None => vec![],
+    };
 
-        let mut writes: Vec<(HistoryNumber, HistoryIndices<T::Value>)> = vec![];
-        let previous = match versions.as_slice() {
-            [start] => history_index_table
-                .get(&HistoryIndexKey(key.clone(), *start))?
-                .map(|record| (*start, record.into_owned())),
-            _ => None,
-        };
-        if let Some((end, HistoryIndices::Previous(range_encoding))) = previous {
-            // Only the start is kept, the end of the record before: that record
-            // becomes the latest again, as before the push that closed it.
-            records.push((end, HistoryIndices::Previous(range_encoding.clone())));
-            let value = change_history_table.get_versioned_key(&end, &key)?;
-            writes.push((
-                LATEST,
-                HistoryIndices::Latest {
-                    start_version_number: end - range_encoding.max_offset(),
-                    range_encoding,
-                    latest_value: value,
-                },
-            ));
-        } else if let Some((&start, rest)) = versions.split_first() {
-            let last = *versions.last().expect("non-empty");
-            let value = change_history_table.get_versioned_key(&last, &key)?;
-            let mut latest = HistoryIndices::new(start, value.clone());
-            for version in rest {
-                if let Some(previous) = latest.push(*version, value.clone())? {
-                    writes.push((
-                        previous.end_version_number,
-                        HistoryIndices::Previous(previous.range_encoding),
-                    ));
-                }
-            }
-            writes.push((LATEST, latest));
-        }
-        for (end, _) in &records {
-            if !writes.iter().any(|(e, _)| e == end) {
-                historical_write_schema.write::<HistoryIndicesTable<T>>((
-                    Cow::Owned(HistoryIndexKey(key.clone(), *end)),
-                    None,
+    let mut writes: Vec<(HistoryNumber, HistoryIndices<T::Value>)> = vec![];
+    let previous = match versions.as_slice() {
+        [start] => history_index_table
+            .get(&HistoryIndexKey(key.clone(), *start))?
+            .map(|record| (*start, record.into_owned())),
+        _ => None,
+    };
+    if let Some((end, HistoryIndices::Previous(range_encoding))) = previous {
+        // Only the start is kept, the end of the record before: that record
+        // becomes the latest again, as before the push that closed it.
+        records.push((end, HistoryIndices::Previous(range_encoding.clone())));
+        let value = change_history_table.get_versioned_key(&end, key)?;
+        writes.push((
+            LATEST,
+            HistoryIndices::Latest {
+                start_version_number: end - range_encoding.max_offset(),
+                range_encoding,
+                latest_value: value,
+            },
+        ));
+    } else if let Some((&start, rest)) = versions.split_first() {
+        let last = *versions.last().expect("non-empty");
+        let value = change_history_table.get_versioned_key(&last, key)?;
+        let mut latest = HistoryIndices::new(start, value.clone());
+        for version in rest {
+            if let Some(previous) = latest.push(*version, value.clone())? {
+                writes.push((
+                    previous.end_version_number,
+                    HistoryIndices::Previous(previous.range_encoding),
                 ));
             }
         }
-        for (end, record) in writes {
+        writes.push((LATEST, latest));
+    }
+    for (end, _) in &records {
+        if !writes.iter().any(|(e, _)| e == end) {
             historical_write_schema.write::<HistoryIndicesTable<T>>((
-                Cow::Owned(HistoryIndexKey(key.clone(), end)),
-                Some(Cow::Owned(record)),
+                Cow::Owned(HistoryIndexKey(key.clone(), *end)),
+                None,
             ));
         }
     }
-    Ok(())
+    let mut bytes = 0;
+    for (end, record) in writes {
+        bytes += record.encode().len();
+        historical_write_schema.write::<HistoryIndicesTable<T>>((
+            Cow::Owned(HistoryIndexKey(key.clone(), end)),
+            Some(Cow::Owned(record)),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Garbage-collects the history of `T` below history number `floor`: every key
@@ -1488,22 +1587,40 @@ pub fn gc_key_below<D: DatabaseTrait<T::HistoricalTableName>, T: VersionedKeyVal
 }
 
 /// Removes the commit id rows of the historical commits at history number
-/// `first` and above; returns their ids.
+/// `first` and above, in one batch; returns their ids.
 pub fn truncate_ids_from<H: HistoricalTables, D: DatabaseTrait<H>>(
     db: Arc<D>,
     first: HistoryNumber,
     historical_write_schema: &D::WriteSchema,
 ) -> Result<Vec<CommitID>> {
+    let (removed, next) =
+        truncate_ids_batch::<H, D>(&db, first, usize::MAX, historical_write_schema)?;
+    debug_assert!(next.is_none());
+    Ok(removed)
+}
+
+/// Removes the commit id rows of at most `limit` historical commits (one at
+/// least), from history number `from` up; returns their ids, and where the next
+/// batch starts, `None` if this is the last.
+pub fn truncate_ids_batch<H: HistoricalTables, D: DatabaseTrait<H>>(
+    db: &Arc<D>,
+    from: HistoryNumber,
+    limit: usize,
+    historical_write_schema: &D::WriteSchema,
+) -> Result<(Vec<CommitID>, Option<HistoryNumber>)> {
     let history_number_table = db.view::<HistoryNumberSchema<H>>()?;
     let mut removed = vec![];
-    for item in history_number_table.iter(&first)? {
+    for item in history_number_table.iter(&from)? {
         let (history_number, commit) = item?;
         let (history_number, commit) = (history_number.into_owned(), commit.into_owned());
+        if removed.len() >= limit.max(1) {
+            return Ok((removed, Some(history_number)));
+        }
         historical_write_schema.write::<HistoryNumberSchema<H>>((Cow::Owned(history_number), None));
         historical_write_schema.write::<CommitIDSchema<H>>((Cow::Owned(commit), None));
         removed.push(commit);
     }
-    Ok(removed)
+    Ok((removed, None))
 }
 
 pub fn confirm_ids_to_history<H: HistoricalTables, D: DatabaseTrait<H>>(

@@ -346,6 +346,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
 
     /// See [`Self::prepare_confirm`]: the new root is `new_root`.
     pub(super) fn prepare_confirm_to(&self, new_root: CommitID) -> Result<Option<FlatConfirm<D>>> {
+        self.check_not_resetting()?;
         let shared = self.history.clone();
         if shared
             .confirming

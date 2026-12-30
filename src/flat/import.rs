@@ -3,11 +3,12 @@
 //!
 //! The state comes in chunks, each written into the history at the height of
 //! `N` as soon as it comes, and a marker in the historical db names the import
-//! while it is written. Finishing writes the commit row of `N`, the readable
-//! ranges and drops the marker in one batch: `N` becomes the historical tip
-//! and the heights in `(L, N)` are not readable. Until then, opening the store
-//! (after a stop) or [`FlatStorage::abort_import`] removes what was written,
-//! back to `L`, by truncating the history at the height of `N`.
+//! while it is written. Finishing writes the commit row of `N` and the readable
+//! ranges in one batch: `N` becomes the historical tip and the heights in
+//! `(L, N)` are not readable. The same batch says that the pending part starts
+//! again on `N`, which comes next (see [`super::removal`]). Until then, opening
+//! the store (after a stop) or [`FlatStorage::abort_import`] removes what was
+//! written, back to `L`, in batches: the marker goes last.
 //!
 //! The chunks hold the state of `N`, not the changes since `L`: finishing
 //! writes a deletion at `N` for every key with a value at `L` that the chunks
@@ -21,6 +22,7 @@ use std::{borrow::Cow, collections::HashMap, sync::atomic::Ordering};
 
 use super::{
     gc::{confirm_noting_overwrites, HistoryReclaim},
+    removal::write_reset_marker,
     storage::FlatStorage,
     tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable, ReadableRangeTable},
     value::StoredValue,
@@ -143,6 +145,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// alive, or while the history of one is written and not finished (see
     /// [`super::FlatConfirm`]): finish it first.
     pub fn begin_import(&mut self, commit: CommitID, height: u64) -> Result<FlatImport> {
+        self.check_not_resetting()?;
         if self.history.confirming.load(Ordering::Acquire)
             || historical_tip(&self.historical_db)? != self.historical_tip()?
         {
@@ -320,26 +323,10 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             write_schema.write::<ReadableRangeTable>((Cow::Owned(end), row));
         }
         write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
+        write_reset_marker::<D>(Some(marker.height), &write_schema);
         db.commit(write_schema)?;
-        self.importing = None;
-        self.reopen()?;
+        self.reset_to(Some(marker.height))?;
         Ok(floor)
-    }
-
-    /// Removes the import being written, if any: the store goes back to its
-    /// base. Returns whether there was one. Also done when the store is
-    /// opened.
-    pub fn abort_import(&mut self) -> Result<bool> {
-        let Some(marker) = self.import_marker()? else {
-            self.importing = None;
-            return Ok(false);
-        };
-        let history = self.history.clone();
-        let _rewrite = history.lock.write();
-        history.count_rewrite();
-        self.importing = None;
-        self.remove_history_from(marker.base.map(|(_, height)| height), D::write_schema())?;
-        Ok(true)
     }
 }
 

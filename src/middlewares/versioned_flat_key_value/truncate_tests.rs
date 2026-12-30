@@ -12,7 +12,8 @@ use rand_chacha::{
 
 use super::{
     confirm_ids_to_history, confirm_maps_to_history, table_schema::VersionedKeyValueSchema,
-    truncate_history_from, truncate_ids_from, HistoryChangeTable, HistoryIndicesTable,
+    truncate_history_batch, truncate_history_from, truncate_ids_batch, truncate_ids_from,
+    ChangeKey, HistoryChangeTable, HistoryIndicesTable, TruncateLimits,
 };
 use crate::middlewares::test_tables::TestHistoricalTable;
 use crate::{
@@ -156,4 +157,59 @@ fn test_truncate_history_to_the_tip_changes_nothing() {
         .is_empty());
     db.commit(ws).unwrap();
     assert_eq!(tables(&db), before);
+}
+
+/// In batches of any size, also stopped after some of them and started again
+/// from the first change: the same tables as in one batch.
+#[test]
+fn test_truncate_history_in_batches() {
+    const TOP: u64 = 900;
+    let limits = |rows, bytes| TruncateLimits { rows, bytes };
+    for first in [0, 1, 512, 850] {
+        let short = Arc::new(Db::empty());
+        write(&short, 0..first, 0);
+        for (limits, stop_after) in [
+            (limits(1, usize::MAX), None),
+            (limits(1, usize::MAX), Some(40)),
+            (limits(7, usize::MAX), Some(1)),
+            (limits(100, usize::MAX), None),
+            (limits(usize::MAX, 1), Some(3)),
+            (limits(0, 0), None),
+        ] {
+            let db = Arc::new(Db::empty());
+            write(&db, 0..TOP, 0);
+            let run = |stop_after: Option<usize>| {
+                let mut batches = 0;
+                let mut next = Some(ChangeKey::new(first, 0));
+                while let Some(from) = next {
+                    let ws = Db::write_schema();
+                    next = truncate_history_batch::<Db, Schema>(&db, first, from, limits, &ws)
+                        .unwrap();
+                    db.commit(ws).unwrap();
+                    batches += 1;
+                    if stop_after == Some(batches) {
+                        return batches;
+                    }
+                }
+                batches
+            };
+            if stop_after.is_some() {
+                run(stop_after);
+            }
+            let changes = tables(&db).1.len() - tables(&short).1.len();
+            let batches = run(None);
+            assert!(batches >= changes.div_ceil(limits.rows.max(1)));
+            // Removing the whole history writes no index record again.
+            assert!(batches > 1 || (first == 0 && limits.rows == usize::MAX));
+            let mut next = Some(first);
+            while let Some(from) = next {
+                let ws = Db::write_schema();
+                let (removed, then) = truncate_ids_batch::<_, Db>(&db, from, 9, &ws).unwrap();
+                assert!(removed.len() <= 9);
+                next = then;
+                db.commit(ws).unwrap();
+            }
+            assert_eq!(tables(&db), tables(&short), "first {first}, {limits:?}");
+        }
+    }
 }

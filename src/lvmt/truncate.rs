@@ -15,8 +15,9 @@ use crate::{
     backends::{DatabaseTrait, TableRead, WriteSchemaTrait},
     lvmt::Result,
     middlewares::{
-        height_to_history_number, readable_range_containing, truncate_history_from,
-        truncate_ids_from, CommitID,
+        height_to_history_number, readable_range_containing, table_schema::VersionedKeyValueSchema,
+        truncate_history_batch, truncate_history_from, truncate_ids_from, ChangeKey, CommitID,
+        HistoryNumber, TruncateLimits,
     },
     StorageError,
 };
@@ -31,6 +32,31 @@ use super::{
     table_schema::{AmtNodes, FlatKeyValue, SlotAllocations},
     types::AmtId,
 };
+
+/// Each batch of [`remove_versions_from`].
+const REMOVAL_LIMITS: TruncateLimits = TruncateLimits {
+    rows: 16384,
+    bytes: 4 << 20,
+};
+
+/// Removes every version of `T` at history number `first` and above, in batches.
+/// `from` is a key encoding no greater than any key of the schema.
+fn remove_versions_from<
+    D: DatabaseTrait<HistoricalTableName>,
+    T: VersionedKeyValueSchema<HistoricalTableName = HistoricalTableName>,
+>(
+    db: &Arc<D>,
+    first: HistoryNumber,
+    from: T::Key,
+) -> Result<()> {
+    let mut next = Some(ChangeKey::new(first, from));
+    while let Some(from) = next.take() {
+        let write_schema = D::write_schema();
+        next = truncate_history_batch::<D, T>(db, first, from, REMOVAL_LIMITS, &write_schema)?;
+        db.commit(write_schema)?;
+    }
+    Ok(())
+}
 
 impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> LvmtStorage<D, P> {
     /// Truncates the historical part to `height`: the commit at `height`
@@ -90,6 +116,7 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
     /// [`Self::truncate_history`]; the target's readable range becomes the open
     /// one at the top.
     fn remove_history_from(&mut self, keep: Option<u64>) -> Result<()> {
+        self.remove_import_versions()?;
         let pending = self.key_value_cache.pending_commit_ids();
         let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
         let db = self.historical_db.clone();
@@ -147,6 +174,21 @@ impl<D: DatabaseTrait<HistoricalTableName>, P: DatabaseTrait<PendingTableName>> 
             &HashSet::new(),
             &HashSet::new(),
         )
+    }
+
+    /// Removes what the import being written wrote, if any, in batches: its
+    /// versions, all above its base, which may be as many as the keys of a state.
+    /// Its marker stays: after a stop, opening the store does this again.
+    fn remove_import_versions(&self) -> Result<()> {
+        let Some(marker) = self.import_marker()? else {
+            return Ok(());
+        };
+        let first = marker
+            .base
+            .map_or(0, |(_, height)| height_to_history_number(height) + 1);
+        remove_versions_from::<D, FlatKeyValue>(&self.historical_db, first, Box::from(&[][..]))?;
+        remove_versions_from::<D, AmtNodes>(&self.historical_db, first, AmtId::root())?;
+        remove_versions_from::<D, SlotAllocations>(&self.historical_db, first, AmtId::root())
     }
 
     /// Deletes the per-commit rows in the pending db of `commits` (state root,

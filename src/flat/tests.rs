@@ -786,32 +786,6 @@ fn test_confirmations_alongside_commits() {
     }
 }
 
-/// A stop in a truncation after the historical db is written: when the store
-/// is opened again, the pending part is cleared and starts on the new tip.
-#[test]
-fn test_a_stop_in_a_truncation_leaves_the_store_on_the_new_tip() {
-    let (h, p) = (
-        Arc::new(WrappedInMemoryDb::empty()),
-        Arc::new(WrappedInMemoryDb::empty()),
-    );
-    let mut store = MemStore::new(h.clone(), p.clone()).unwrap();
-    let ids = chain(&mut store, 30);
-    store.confirm(20, ids[29]).unwrap();
-    store.crash_at = Some(CrashPoint::TruncateAfterHistoricalCommit);
-    assert!(store.truncate_history(9).is_err());
-    drop(store);
-
-    let mut store = MemStore::new(h, p).unwrap();
-    assert_eq!(store.historical_tip().unwrap(), Some((ids[9], 9)));
-    assert_eq!(store.height_of_pending_root(), 10);
-    assert!(store.get(&ids[10], &key(0)).is_err());
-    assert_eq!(store.get(&ids[9], &key(0)).unwrap(), value(9));
-    let id = CommitID::repeat_byte(0xee);
-    store.commit(Some(ids[9]), id, [(key(0), None)]).unwrap();
-    assert_eq!(store.get(&id, &key(0)).unwrap(), None);
-    assert_eq!(store.get(&id, &key(9)).unwrap(), value(9));
-}
-
 /// Below the floor, the state is not readable; at the floor and above, a
 /// deleted key reads as deleted after the collection reclaimed its tombstone.
 #[test]

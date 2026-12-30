@@ -28,6 +28,9 @@ mod iter_tests;
 mod memory_tests;
 #[cfg(test)]
 mod pending_cleanup_tests;
+mod removal;
+#[cfg(test)]
+mod removal_tests;
 mod storage;
 mod tables;
 #[cfg(test)]

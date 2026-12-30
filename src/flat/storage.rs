@@ -2,7 +2,6 @@
 //! and garbage-collecting the history.
 
 use std::{
-    borrow::Cow,
     fs,
     path::Path,
     sync::{
@@ -14,30 +13,28 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    confirm::{confirm_marker, historical_commit_at, remove_confirm_marker},
-    gc::{history_floor, remove_log_from},
+    confirm::{confirm_marker, historical_commit_at},
+    gc::history_floor,
     history::{
         begin_prefix_iter, prefix_range, readable_history_number, FlatHistory, HistoryShared,
         PrefixIter,
     },
-    import::ImportInProgressTable,
-    tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable, ReadableRangeTable},
+    removal::{reset_marker, write_reset_marker, ResetMarker},
+    tables::{FlatHistoricalTable, FlatKeyValues, FlatPendingTable},
     value::StoredValue,
     FlatError, Result,
 };
 use crate::{
     backends::{
-        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, RocksDbMemory, TableRead,
-        WriteSchemaTrait,
+        impls::kvdb_rocksdb::WrappedRocksDb, DatabaseTrait, RocksDbMemory,
     },
     errors::StorageError,
     middlewares::{
-        height_to_history_number, historical_tip, primitives_clear_pending_schema,
-        primitives_gc_until_height, primitives_initialize_empty_schema, primitives_recover_schema,
-        primitives_verify_no_newer_records, primitives_verify_schema_is_empty,
-        readable_range_containing, truncate_history_from, truncate_ids_from, CommitID,
-        DeferredSnapshot, PendingKeyValueConfig, RecoveryError, TreeWithTracker, VersionedStore,
-        VersionedStoreCache, VersionedStoreReader, PENDING_CLEANUP_RECORDS_PER_BATCH,
+        historical_tip, primitives_gc_until_height, primitives_initialize_empty_schema,
+        primitives_recover_schema, primitives_verify_no_newer_records,
+        primitives_verify_schema_is_empty, CommitID, DeferredSnapshot, PendingKeyValueConfig,
+        RecoveryError, TreeWithTracker, VersionedStore, VersionedStoreCache, VersionedStoreReader,
+        PENDING_CLEANUP_RECORDS_PER_BATCH,
     },
     traits::KeyValueStoreRead,
 };
@@ -81,8 +78,6 @@ pub(super) enum CrashPoint {
     /// A confirmation, after its history is all committed, before the
     /// pending db is.
     ConfirmBeforePendingCommit,
-    /// A truncation, after the historical db is committed.
-    TruncateAfterHistoricalCommit,
 }
 
 #[cfg(test)]
@@ -101,15 +96,6 @@ thread_local! {
     /// on this thread, see [`FlatStorage::new`].
     pub(super) static CRASH_ON_OPEN: std::cell::Cell<Option<CrashPoint>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// Why [`FlatStorage::from_bootstrap`] clears the pending db.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ClearPending {
-    /// The pending db could not be recovered: an anomaly.
-    AfterFailedRecovery,
-    /// A truncation or an import reopens the store on its historical tip.
-    Reopen,
 }
 
 /// The memory RocksDB may take for each database of the store, see
@@ -177,7 +163,18 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     ///
     /// Then an import that was not finished is removed (see
     /// [`Self::abort_import`]).
+    ///
+    /// Before all this, a truncation (or the end of an import) stopped midway
+    /// is finished, and the pending part starts on the historical tip (see
+    /// [`super::removal`]).
     pub fn new(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+        if let Some(ResetMarker { keep }) = reset_marker(&historical_db)? {
+            log::warn!(
+                "Finishing the truncation or the import of the flat store stopped midway: its \
+                historical tip is at height {keep:?}, the pending part starts again on it."
+            );
+            return Self::finish_reset(historical_db, pending_db, keep);
+        }
         let mut storage = Self::open(historical_db, pending_db)?;
         if storage.abort_import()? {
             log::warn!("Removed an import of the flat store that was not finished.");
@@ -214,7 +211,11 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
                     "Failed to recover the pending part of the flat store: {e}. Clearing it: \
                     ALL UNCONFIRMED COMMITS ARE LOST."
                 );
-                Self::from_bootstrap(historical_db, pending_db, ClearPending::AfterFailedRecovery)
+                let keep = historical_tip(&historical_db)?.map(|(_, height)| height);
+                let write_schema = D::write_schema();
+                write_reset_marker::<D>(keep, &write_schema);
+                historical_db.commit(write_schema)?;
+                Self::finish_reset(historical_db, pending_db, keep)
             }
         }
     }
@@ -296,26 +297,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         Ok(Self::with_pending_part(historical_db, pending_db, tree))
     }
 
-    fn from_bootstrap(
-        historical_db: Arc<D>,
-        pending_db: Arc<P>,
-        why: ClearPending,
-    ) -> Result<Self> {
-        match why {
-            ClearPending::AfterFailedRecovery => {
-                log::warn!("Clearing the pending db of the flat store after a failed recovery.")
-            }
-            ClearPending::Reopen => log::info!(
-                "Reopening the flat store on its historical tip: the pending part is dropped."
-            ),
-        }
-        let write_schema = P::write_schema();
-        primitives_clear_pending_schema::<PendingSchema, P>(&pending_db, &write_schema)?;
-        pending_db.commit(write_schema)?;
-        Self::from_empty_pending(historical_db, pending_db)
-    }
-
-    fn from_empty_pending(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
+    pub(super) fn from_empty_pending(historical_db: Arc<D>, pending_db: Arc<P>) -> Result<Self> {
         let (parent_of_root, height_of_root) = Self::root_from_history(&historical_db)?;
         primitives_verify_schema_is_empty::<PendingSchema, P>(&pending_db)?;
         let write_schema = P::write_schema();
@@ -346,18 +328,6 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
             crash_at: None,
         }
     }
-
-    /// Drops the pending part and starts it again on the historical tip, after
-    /// the history changed below it.
-    pub(super) fn reopen(&mut self) -> Result<()> {
-        let reopened = Self::from_bootstrap(
-            self.historical_db.clone(),
-            self.pending_db.clone(),
-            ClearPending::Reopen,
-        )?;
-        self.cache = reopened.cache;
-        Ok(())
-    }
 }
 
 // Committing and reading.
@@ -372,6 +342,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         commit: CommitID,
         changes: impl IntoIterator<Item = (Box<[u8]>, Option<Box<[u8]>>)>,
     ) -> Result<()> {
+        self.check_not_resetting()?;
         let write_schema = P::write_schema();
         let mut store = VersionedStore::new(self.historical_db.clone(), &mut self.cache)?;
         store.add_to_pending_part(
@@ -388,6 +359,7 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
 
     /// A reader of the store, see [`FlatReader`].
     pub fn as_reader(&self) -> Result<FlatReader<'_, D, P>> {
+        self.check_not_resetting()?;
         Ok(FlatReader {
             storage: self,
             inner: VersionedStoreReader::new(self.historical_db.clone(), &self.cache)?,
@@ -687,9 +659,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
     /// and the pending part starts again on it. The state at `height` must be
     /// readable. Costs time linear in the changes removed.
     ///
-    /// The historical db is written in one batch, then the pending db is
-    /// cleared: after a stop in between, the pending part no longer matches
-    /// the historical tip when the store is opened, and is cleared then.
+    /// The removal is done in batches of bounded size, so it takes a bounded
+    /// memory. A stop before the first one leaves the store as it was; after
+    /// it, opening the store finishes the truncation (see [`super::removal`]).
     pub fn truncate_history(&mut self, height: u64) -> Result<()> {
         let history = self.history.clone();
         let _rewrite = history.lock.write();
@@ -706,60 +678,9 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         }
         drop(reader);
         history.count_rewrite();
-        self.remove_history_from(Some(height), D::write_schema())
-    }
-
-    /// Removes the history above `keep` (`None`: all of it), writing also the
-    /// writes already in `write_schema`, then reopens the store on the new tip.
-    /// Call holding the history lock exclusively, the rewrite counted.
-    /// The readable range holding `keep` becomes the open one at the top.
-    pub(super) fn remove_history_from(
-        &mut self,
-        keep: Option<u64>,
-        write_schema: D::WriteSchema,
-    ) -> Result<()> {
-        let db = self.historical_db.clone();
-        let history = self.history.clone();
-        let mut cursor = history.writes.lock();
-        let first = keep.map_or(0, |h| height_to_history_number(h) + 1);
-        remove_log_from(&db, first, &write_schema)?;
-        // An import being written is above the tip: removed too. So is the
-        // history of a confirmation not finished: it ends.
-        write_schema.write::<ImportInProgressTable>((Cow::Owned(0), None));
-        remove_confirm_marker::<D>(&write_schema);
-        self.importing = None;
-        truncate_history_from::<D, FlatKeyValues>(
-            db.clone(),
-            first,
-            Box::from(&[][..]),
-            &write_schema,
-        )?;
-        truncate_ids_from::<_, D>(db.clone(), first, &write_schema)?;
-
-        let ranges = db.view::<ReadableRangeTable>()?;
-        let mut open_from = None;
-        if let Some(height) = keep {
-            if ranges.iter_from_start()?.next().is_some() {
-                let (start, _) = readable_range_containing(&*ranges, height)?
-                    .ok_or(StorageError::ConsistencyCheckFailure)?;
-                open_from = Some(start);
-            }
-        }
-        for item in ranges.iter(&keep.unwrap_or(0))? {
-            let (end, _) = item?;
-            write_schema.write::<ReadableRangeTable>((Cow::Owned(*end), None));
-        }
-        if let Some(start) = open_from {
-            write_schema
-                .write::<ReadableRangeTable>((Cow::Owned(u64::MAX), Some(Cow::Owned(start))));
-        }
-        db.commit(write_schema)?;
-        cursor.rewind_to(first);
-        drop(cursor);
-        #[cfg(test)]
-        if self.crash_at == Some(CrashPoint::TruncateAfterHistoricalCommit) {
-            return Err(crashed());
-        }
-        self.reopen()
+        let write_schema = D::write_schema();
+        write_reset_marker::<D>(Some(height), &write_schema);
+        self.historical_db.commit(write_schema)?;
+        self.reset_to(Some(height))
     }
 }

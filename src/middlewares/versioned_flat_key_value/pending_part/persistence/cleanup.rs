@@ -16,7 +16,7 @@ pub mod primitives {
     use crate::backends::{TableSchema, WriteSchemaTrait};
 
     use super::super::{
-        DatabaseTrait, PendingKeyValueSchema, RecoveryError, Result, SnapshotKey,
+        DatabaseTrait, PendingKeyValueSchema, RecoveryError, Result, SnapshotId, SnapshotKey,
         SnapshotRecordType, SnapshotValue, SnapshotsTable, TableRead, WalKey, WalTable,
     };
 
@@ -120,6 +120,25 @@ pub mod primitives {
         );
 
         Ok(Some(kept_height))
+    }
+
+    /// Deletes every record of the pending db (snapshots and WALs) of a schema, in
+    /// batches of at most `records_per_batch` records (at least one), committed as
+    /// they are filled.
+    ///
+    /// A stop between two batches leaves a pending db that holds no consistent state,
+    /// and that recovery might not tell from one: the caller must record, before, that
+    /// it is being cleared, and clear it again after a stop.
+    pub fn clear_in_batches<S: PendingKeyValueSchema, P: DatabaseTrait<S::TableName>>(
+        db: &Arc<P>,
+        records_per_batch: usize,
+    ) -> Result<()> {
+        let mut batches = Batches::<S, P>::new(db, records_per_batch);
+        let start = SnapshotKey::seek_key_for_height(0).key;
+        batches.delete_from::<SnapshotsTable<S>>(&start, |_| Some(true))?;
+        let start = WalKey::seek_key_for_snapshot(SnapshotId(0)).key;
+        batches.delete_from::<WalTable<S>>(&start, |_| Some(true))?;
+        batches.finish()
     }
 
     /// A stop of the cleanups of a thread after some batches, for tests.

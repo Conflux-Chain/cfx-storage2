@@ -24,6 +24,7 @@ pub use bootstrap::primitives::{
 #[cfg(test)]
 pub use cleanup::primitives::test_hooks as pending_cleanup_test_hooks;
 pub use cleanup::primitives::{
+    clear_in_batches as primitives_clear_pending_in_batches,
     gc_until_height as primitives_gc_until_height,
     DEFAULT_RECORDS_PER_BATCH as PENDING_CLEANUP_RECORDS_PER_BATCH,
 };
