@@ -269,9 +269,15 @@ impl<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<FlatPendingTable>> 
         history.resetting.store(true, Ordering::Release);
         self.importing = None;
         let mut cursor = history.writes.lock();
+        // A snapshot of the pending part taken before and not written yet must
+        // not go to the new one.
+        *self.snapshot_written_height.lock() = u64::MAX;
         let reset = Self::finish_reset(self.historical_db.clone(), self.pending_db.clone(), keep)?;
         cursor.rewind_to(first_above(keep));
         self.cache = reset.cache;
+        // The new pending root may be below the heights written and cleaned up.
+        self.snapshot_written_height = reset.snapshot_written_height;
+        self.last_gc_height = reset.last_gc_height;
         history.resetting.store(false, Ordering::Release);
         Ok(())
     }

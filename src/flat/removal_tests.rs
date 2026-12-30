@@ -11,7 +11,7 @@ use super::{
         CommitIdTable, FlatKeyValues, HistoryNumberTable, OverwriteLogTable, ReadableRangeTable,
     },
     CommitID, FlatError, FlatHistoricalTable, FlatMemory, FlatPendingTable, FlatStorage,
-    RocksDbMemory,
+    RocksDbMemory, CHANGE_ROOTS_PER_SNAPSHOT,
 };
 use crate::{
     backends::{
@@ -339,6 +339,53 @@ fn test_the_end_of_an_import_stopped_is_finished_when_opened() {
             assert_state(store, &IMPORT, &state);
         },
     );
+}
+
+/// After a truncation, the snapshots of the pending part and the cleanups of the
+/// pending db go on from the new root, not only once it is above the old one; a
+/// snapshot taken before is not written after.
+#[test]
+fn test_snapshots_and_cleanups_go_on_after_a_truncation() {
+    let dbs = dbs();
+    let mut store = open(&dbs).unwrap();
+    let mut states = BTreeMap::new();
+    let n = 10 * CHANGE_ROOTS_PER_SNAPSHOT;
+    commits(&mut store, None, 0..n + 2, &mut states);
+    let mut taken = None;
+    for height in 1..=n {
+        if let Some(snapshot) = store.confirm_deferring_snapshot(height, id(n + 1)).unwrap() {
+            // The last one is left to write.
+            if let Some(before) = taken.replace(snapshot) {
+                before.run().unwrap();
+            }
+        }
+    }
+    store.pending_cleanup().unwrap().unwrap().run().unwrap();
+    store.truncate_history(5).unwrap();
+    let rows_after_truncation = snapshot_heights(&dbs);
+    taken.unwrap().run().unwrap();
+    assert_eq!(snapshot_heights(&dbs), rows_after_truncation);
+
+    let top = 6 + 4 * CHANGE_ROOTS_PER_SNAPSHOT;
+    commits(&mut store, Some(id(5)), 6..top + 2, &mut states);
+    for height in 7..=top {
+        store.confirm(height, id(top + 1)).unwrap();
+    }
+    let heights = snapshot_heights(&dbs);
+    assert!(heights.len() > 2, "{heights:?}");
+    store.pending_cleanup().unwrap().unwrap().run().unwrap();
+    assert!(snapshot_heights(&dbs).len() < heights.len());
+    drop(store);
+    let store = open(&dbs).unwrap();
+    assert_eq!(store.height_of_pending_root(), top);
+    for height in 0..top + 2 {
+        assert_state(&store, &id(height), &states[&height]);
+    }
+}
+
+/// The heights of the snapshots of the pending part in the pending db.
+fn snapshot_heights(dbs: &Dbs) -> Vec<u64> {
+    crate::middlewares::snapshot_heights::<super::storage::PendingSchema, _>(&dbs.1).unwrap()
 }
 
 /// A truncation stopped before its first batch did not happen.

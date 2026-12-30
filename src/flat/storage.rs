@@ -54,10 +54,10 @@ pub struct FlatStorage<D: DatabaseTrait<FlatHistoricalTable>, P: DatabaseTrait<F
     pub(super) pending_db: Arc<P>,
     pub(super) cache: VersionedStoreCache<FlatKeyValues, P>,
     /// Shared with the [`PendingCleanup`]s it hands out.
-    last_gc_height: Arc<AtomicU64>,
+    pub(super) last_gc_height: Arc<AtomicU64>,
     /// Shared with the [`PendingSnapshot`]s it hands out: the height of the
     /// latest pending snapshot they wrote, held while one is written.
-    snapshot_written_height: Arc<Mutex<u64>>,
+    pub(super) snapshot_written_height: Arc<Mutex<u64>>,
     /// Shared with the detached readers of the history, see [`super::history`].
     pub(super) history: Arc<HistoryShared>,
     /// The import being written, if any: its session (see [`super::import`]).
